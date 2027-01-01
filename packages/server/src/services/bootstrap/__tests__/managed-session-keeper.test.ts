@@ -513,13 +513,14 @@ describe('ManagedSessionKeeper: what holds a session', () => {
     expect(h.restores).toEqual([]);
   });
 
-  it('drops the record of a deleted session: nothing above info, and a later exit is ignored', async () => {
+  it('keeps the record of a deleted session: nothing above info, and a later exit is ignored', async () => {
     const h = harness();
     h.world.state = 'session-not-loaded';
     h.world.exists = false;
     h.die();
     await h.pass(5 * SECOND);
-    expect(h.keeper.getEntryState('s1')).toBeUndefined();
+    expect(h.keeper.getEntryState('s1')).toEqual({ state: 'restoring' });
+    expect(h.keeper.record('watch')).toMatchObject({ sessionId: 's1', gone: true });
     expect(h.lines.map((line) => line.level)).toEqual(['debug']);
     h.die();
     await h.pass(10 * MINUTE);

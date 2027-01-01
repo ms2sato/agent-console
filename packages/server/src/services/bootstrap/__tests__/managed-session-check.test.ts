@@ -128,10 +128,17 @@ function harness(options: Options = { onRestart: 'PROMPT TEXT' }) {
     logger,
   });
   const plan: BootstrapEntryPlan = {
+    key: 'watch',
+    repository: 'app',
+    orchestrator: false,
     repositoryId: 'repo-1',
-    timers: options.timers ?? [],
-    ...(options.agent !== undefined ? { agent: options.agent } : {}),
-    ...(options.model !== undefined ? { model: options.model } : {}),
+    entry: {
+      key: 'watch',
+      branch: 'ops/watch',
+      timers: options.timers ?? [],
+      ...(options.agent !== undefined ? { agent: options.agent } : {}),
+      ...(options.model !== undefined ? { model: options.model } : {}),
+    } as BootstrapEntryPlan['entry'],
   };
   const check = new ManagedSessionCheck({
     keeper,
@@ -176,6 +183,7 @@ function harness(options: Options = { onRestart: 'PROMPT TEXT' }) {
           return world.activate();
         },
         initialPromptAttached: () => world.attached,
+        sessionExists: async () => true,
       },
     },
     sessions: {
@@ -754,9 +762,9 @@ describe('bootstrapEntryPlans', () => {
         ],
       },
     };
-    expect([...bootstrapEntryPlans(handoff)]).toEqual([
-      ['parent', { repositoryId: 'repo-1', agent: 'x', model: 'm', timers: [TICK] }],
-      ['child', { repositoryId: 'repo-1', timers: [] }],
+    expect([...bootstrapEntryPlans(handoff)]).toMatchObject([
+      ['parent', { repository: 'app', repositoryId: 'repo-1', entry: { agent: 'x', model: 'm', timers: [TICK] } }],
+      ['child', { repository: 'app', repositoryId: 'repo-1', parentKey: 'parent', entry: { key: 'child', branch: 'b' } }],
     ]);
   });
 });

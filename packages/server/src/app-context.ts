@@ -55,7 +55,9 @@ import type { BranchWatcherService as BranchWatcherServiceType } from './service
 import type { InboundIntegrationInstance } from './services/inbound/index.js';
 import { initializeInboundIntegration } from './services/inbound/index.js';
 import { runBootstrap } from './services/bootstrap/apply.js';
-import { bootstrapEntryPlans, runBootstrapSessions } from './services/bootstrap/apply-sessions.js';
+import { bootstrapEntryPlans, runBootstrapSessions, type BootstrapSessionDeps } from './services/bootstrap/apply-sessions.js';
+import { ManagedSessionRecreation } from './services/bootstrap/managed-session-recreation.js';
+import { isDeletionInProgress } from './services/worktree-deletion-service.js';
 import { ManagedSessionCheck, type ManagedSessionCheckDeps } from './services/bootstrap/managed-session-check.js';
 import { ManagedSessionKeeper } from './services/bootstrap/managed-session-keeper.js';
 import { ManagedSessions } from './services/bootstrap/managed-sessions.js';
@@ -1034,7 +1036,7 @@ export async function createAppContext(
           });
           // What the periodic check needs is built before the keeper is made or anything is registered: a
           // failure there leaves no keeper and lets the start-up go on.
-          let checkParts: Pick<ManagedSessionCheckDeps, 'entries' | 'ports'>;
+          let checkParts: { entries: ManagedSessionCheckDeps['entries']; ports: BootstrapSessionDeps };
           try {
             checkParts = { entries: bootstrapEntryPlans(bootstrapHandoff), ports: buildSessionDeps() };
           } catch (error) {
@@ -1061,8 +1063,10 @@ export async function createAppContext(
               resume: (sessionId) => keeper.resumeSession(sessionId),
             });
             sessionManager.addSessionDeletedListener((sessionId) => keeper.forgetSession(sessionId));
+            let recreation: ManagedSessionRecreation | undefined;
             const check = new ManagedSessionCheck({
               keeper,
+              looked: () => recreation?.requestRun(),
               ...checkParts,
               sessions: {
                 managedSessionState: (sessionId) => sessionManager.managedSessionState(sessionId),
@@ -1070,6 +1074,13 @@ export async function createAppContext(
               },
             });
             keeper.onStop(() => check.stop());
+            recreation = new ManagedSessionRecreation({
+              keeper,
+              ...checkParts,
+              timers: check,
+              isWorktreeDeletionInProgress: isDeletionInProgress,
+              broadcastSession: (sessionId) => sessionManager.broadcastSession(sessionId),
+            });
             check.start();
             return keeper;
           });

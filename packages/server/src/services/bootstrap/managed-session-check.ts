@@ -45,7 +45,7 @@ export const CHECK_TIMING_DEFAULTS: CheckTiming = {
 export interface ManagedSessionCheckDeps {
   keeper: Pick<
     ManagedSessionKeeper,
-    'records' | 'limits' | 'recreationOf' | 'dropMissingWorkers' | 'enqueue' | 'sendRestartNotice'
+    'records' | 'limits' | 'recreationOf' | 'dropMissingWorkers' | 'enqueue' | 'sendRestartNotice' | 'forgetSession'
   >;
   /** The config's entries by key. */
   entries: ReadonlyMap<string, BootstrapEntryPlan>;
@@ -54,7 +54,7 @@ export interface ManagedSessionCheckDeps {
     repositories: Pick<BootstrapSessionDeps['repositories'], 'getRepository'>;
     sessions: Pick<
       BootstrapSessionDeps['sessions'],
-      'getLiveSession' | 'activateEmbeddedAgentWorker' | 'initialPromptAttached'
+      'getLiveSession' | 'activateEmbeddedAgentWorker' | 'initialPromptAttached' | 'sessionExists'
     >;
   };
   sessions: {
@@ -63,6 +63,8 @@ export interface ManagedSessionCheckDeps {
     createWorker(sessionId: string, params: CreateWorkerParams): Promise<Worker | null>;
   };
   logger?: Pick<ReturnType<typeof createLogger>, 'info' | 'warn' | 'error' | 'debug'>;
+  /** Called at the end of each look, for the records that are gone. */
+  looked?: () => void;
 }
 
 /** What one look saw missing of one session. */
@@ -138,13 +140,25 @@ export class ManagedSessionCheck {
   private async lookAtRecords(): Promise<void> {
     for (const record of this.deps.keeper.records()) {
       if (this.stopped) return;
+      if (record.gone) continue;
       try {
+        if (await this.rowIsGone(record)) {
+          this.deps.keeper.forgetSession(record.sessionId);
+          continue;
+        }
         const missing = await this.lookAt(record);
         if (missing !== null) this.confirmLater(record, missing);
       } catch (error) {
         this.unknown(record, error);
       }
     }
+    this.deps.looked?.();
+  }
+
+  /** A deletion the keeper was not told of. Asked only of a session that is not running. */
+  private async rowIsGone({ sessionId }: ManagedSessionRecord): Promise<boolean> {
+    const { sessions } = this.deps.ports;
+    return sessions.getLiveSession(sessionId) === undefined && !(await sessions.sessionExists(sessionId));
   }
 
   /** What one session lacks; null when nothing, or when it may not be touched. */
@@ -160,7 +174,7 @@ export class ManagedSessionCheck {
       worker: !hasWorker && this.deps.keeper.recreationOf(record.sessionId)?.gaveUp === null,
       timers: new Set(),
     };
-    for (const timer of plan.timers) {
+    for (const timer of plan.entry.timers ?? []) {
       try {
         if ((await this.lookAtTimer(record, live, timer)).missing) missing.timers.add(timer.key);
       } catch (error) {
@@ -207,8 +221,17 @@ export class ManagedSessionCheck {
     if (missing.worker && !live.workers.some(canReceiveNotifications)) {
       await this.recreateWorker(record, plan, current);
     }
-    for (const timer of plan.timers) {
-      if (!missing.timers.has(timer.key)) continue;
+    await this.repairTimers(record, missing.timers, current);
+  }
+
+  /** Make the config timers of `keys` (all of the entry's without it) for a session that is running. */
+  async repairTimers(
+    record: ManagedSessionRecord,
+    keys: ReadonlySet<string> | undefined,
+    current: () => boolean,
+  ): Promise<void> {
+    for (const timer of this.deps.entries.get(record.key)?.entry.timers ?? []) {
+      if (keys !== undefined && !keys.has(timer.key)) continue;
       // Asked again for each: a pause or a delete may have begun during the step before.
       const session = current() ? this.touchable(record.sessionId) : undefined;
       if (session === undefined) return;
@@ -243,9 +266,9 @@ export class ManagedSessionCheck {
       return;
     }
     this.repositoryMissing.delete(key);
-    const agent = ports.resolveAgent(plan.agent, repository);
+    const agent = ports.resolveAgent(plan.entry.agent, repository);
     if (!agent.ok) return this.giveUp(record, recreation, 'agent-unresolved');
-    const model = plan.model !== undefined ? { model: plan.model } : {};
+    const model = plan.entry.model !== undefined ? { model: plan.entry.model } : {};
     const params: CreateWorkerParams =
       agent.embeddedAgentId !== undefined
         ? { type: 'embedded-agent', embeddedAgentId: agent.embeddedAgentId, ...model }
