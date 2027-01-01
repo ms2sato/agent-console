@@ -232,6 +232,8 @@ describe('ManagedSessionCheck: when it looks', () => {
     h.removeAll();
     await h.look();
     h.keeper.stop();
+    // Neither the period nor the second look is left waiting.
+    expect(jest.getTimerCount()).toBe(0);
     await h.confirm();
     await h.cycle();
     expect(h.created).toEqual([]);
