@@ -231,6 +231,24 @@ function checkTimerKeys(timers: BootstrapTimerEntry[], at: string): string | nul
 }
 
 /**
+ * A repeated top-level key: `Bun.YAML` keeps the later value and does not expose duplicates, so
+ * scan the non-indented `key:` lines. Block-scalar content is always indented and cannot match.
+ * Returns the first repeated key and the line of its later occurrence, or null.
+ */
+function findDuplicateTopLevelKey(text: string): { key: string; line: number } | null {
+  const seen = new Set<string>();
+  const lines = text.split(/\r?\n/);
+  for (const [index, line] of lines.entries()) {
+    const match = /^(?:'([^']*)'|"([^"]*)"|([^\s:#][^:\s]*))\s*:(?:\s|$)/.exec(line);
+    if (match === null) continue;
+    const key = match[1] ?? match[2] ?? match[3]!;
+    if (seen.has(key)) return { key, line: index + 1 };
+    seen.add(key);
+  }
+  return null;
+}
+
+/**
  * Read, parse and check the config at `filePath`. Never throws: every failure is a
  * `{ ok: false, reason }` whose reason names the failing place and nothing of the file's content.
  */
@@ -251,6 +269,11 @@ export async function loadBootstrapConfig(
     parsed = Bun.YAML.parse(text);
   } catch {
     return { ok: false, reason: 'config file is not valid YAML' };
+  }
+
+  const duplicate = findDuplicateTopLevelKey(text);
+  if (duplicate !== null) {
+    return { ok: false, reason: `${duplicate.key}: duplicate key on line ${duplicate.line}` };
   }
 
   const result = v.safeParse(BootstrapConfigSchema, parsed);

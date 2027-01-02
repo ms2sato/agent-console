@@ -215,6 +215,18 @@ describe('runBootstrap', () => {
       });
     }
 
+    it('dry run reports a repeated top-level key and applies nothing', async () => {
+      await run('version: 1\nrepositories:\n  - key: app\n    path: /srv/app\nrepositories: []\n', { dryRun: true });
+
+      expect(await countRows(db, 'repositories')).toBe(0);
+      expect(fake.registerCalls).toEqual([]);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]!.level).toBe('error');
+      expect(logs[0]!.msg).toBe('Bootstrap: config rejected');
+      expect(logs[0]!.obj.reason).toBe('repositories: duplicate key on line 5');
+      expect(logs[0]!.obj.dryRun).toBe(true);
+    });
+
     it('a file that only says version 1 is valid and reports zero entries', async () => {
       await run('version: 1\n');
 
