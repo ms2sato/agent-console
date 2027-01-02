@@ -28,6 +28,8 @@ the runner was installed in; the server only records it as a label (section 8).
 - **Location**: a (target, path, OS user) triple; the only way code names a folder (section 6).
 - **Entrance**: the way an agent calls an operation (MCP tool, or the bundled command). All
   entrances reach the same operation (section 7.1).
+- **Person's agent folder**: one folder per person that a template attaches to that person's
+  short-lived boxes, for the agent's own files (section 8.2).
 - **Unreachable**: the server has no connection to a session's target. It says nothing about the session
   itself: it does not make a session paused or ended, and a paused session's target can be
   unreachable too.
@@ -44,7 +46,7 @@ interface ExecutionTarget {
   readonly processes: ProcessPort;   // long-lived: PTY workers, piped subprocesses
   readonly commands: CommandPort;    // one-shot: run as a user in a folder, with stdin and a time limit
   readonly watches: WatchPort;       // "something under this folder changed"
-  readonly layout: TargetLayout;     // where worktrees, prompt files and delivery copies go on this target
+  readonly layout: TargetLayout;     // where worktrees and prompt files go on this target
   readonly reachability: Reachability; // current state, and an event when it changes; `local` is always reachable
   readonly entrance: EntranceTexts;  // the lines a session is told to run (section 7.1)
   recover(session: PersistedSession): RecoveredWorkers;  // returns at once (section 5)
@@ -96,7 +98,7 @@ sends requests, the runner sends replies and events. The PoC builds one directio
 |---|---|
 | `start` (spawn request, stdio mode) | `started` / `start-failed` |
 | `input` (processId, inputSeq, bytes) | `input-ack` (processId, last applied inputSeq) |
-| `resize`, `stop` (whole process tree) | `output` (processId, byte offset, bytes) |
+| `resize`, `redraw` (the terminal is told its size changed, with the size unchanged), `stop` (whole process tree) | `output` (processId, byte offset, bytes) |
 | `run` (one-shot command) | `exit` (processId, code, signal) |
 | `watch` / `unwatch` | `changed` (watchId) |
 | `replay` (processId, from offset) | `gap` (processId, from, to): replay buffer overflowed |
@@ -176,8 +178,10 @@ healthy session. The protection is structural, not an `if` at each site:
    in memory and shown; it writes nothing to the row. A repository whose folder is on a target that
    cannot be reached is loaded from its record, never skipped.
 4. **Adopting a running process** is a new path in the worker manager: build the in-memory worker
-   around an existing process, replay from the stored offset, rebuild the activity state from the
-   output. No command is typed again. A process found mid-start (sentinel not yet seen) is stopped
+   around an existing process, replay from the stored offset, then ask the target to
+   make the process draw its screen again, and take the activity state from that drawing. Until it
+   has arrived (or a short bound has passed) the state is not trusted: nothing is typed into an
+   adopted process because it looks idle. No command is typed again. A process found mid-start (sentinel not yet seen) is stopped
    and started normally.
 
 The same mechanism could later serve `local` through a runner on the server's own machine, so
@@ -202,8 +206,10 @@ acceptable in the throwaway PoC only.
 
 A repository needs a folder per target. Today a repository has one path; that path becomes its
 location on `local`, and other targets get a row each (repository, target, path). Cloning on a
-target and the personal logins there (the agent's, the git host's) are done by the person, once,
-on the target. AgentConsole never copies a personal login to a target.
+target and the personal logins there (the agent's, the git host's) are done by the person, on the
+target. On a long-lived target that is once per login (until it expires). For short-lived boxes, see
+"The person's agent folder" in section 8.2. AgentConsole never copies a personal login to a target,
+and never reads one.
 
 ## 7. Identity
 
@@ -310,7 +316,7 @@ caller runs and however it calls.
 - **No text typed into a session names a path of the server's machine or an entrance the session
   does not have.** This covers the initial prompt, a message notice, the digest of messages kept
   while paused, and the reply instruction. Code that produces them builds a value (kind, sender,
-  references to bodies); the session's target writes the delivery copies and renders the text with
+  references to bodies); the session's target renders the text with
   its own paths and its own entrance. Finished text is never rewritten, and there is no branch on
   the kind of target.
 - **Bodies never travel as arguments.** A message body or a prompt is given on standard input or
@@ -354,12 +360,22 @@ What the command does not remove, stated so that it is not discovered late:
 
 - The agent must learn the command; the guides above are how, for every kind of agent.
 - An agent that asks a person before running a shell command needs an allow rule for this command
-  in its own settings to run unattended. AgentConsole does not answer that question for the
-  person. MCP tools need the equivalent rule today (unverified for each kind of agent).
+  in its own settings to run unattended. Measured with the built-in terminal agent in its asking
+  mode: without the rule it asks; with one rule for the command it does not. The rule is the
+  person's to write; AgentConsole does not answer that question for the person and does not write
+  the rule. MCP tools need the equivalent rule today (unverified for each kind of agent).
+- The same agent also asks before reading a file outside its work folder, which is where a delivery
+  copy of a message would be. So on a target the body of a message is read **through the command**:
+  the typed notice names the message, and the command prints it (in parts for a long body). The
+  server's copy is the record; it answers only for a message addressed to the caller's session
+  (class `own-session`). One allow rule then covers calling and reading, and no delivery copies are
+  written on a target. Local sessions keep today's file until step 3c. (Not exercised; the
+  alternative is a second allow rule for the delivery folder, written by each person per agent.)
 - An agent that runs shell commands inside its own sandbox may block the loopback address; the
   sandbox settings on that target must allow it. An MCP call is made by the agent's own process
   and is not subject to that sandbox, so this is a real difference (unverified; measured before
-  stage 3 is offered).
+  stage 3 is offered). In the PoC's box the agent's own sandbox could not start at all, so this stays
+  unmeasured.
 - A held call (section 7) keeps the command waiting; the agent's time limit for a shell command
   bounds the hold.
 
@@ -482,6 +498,30 @@ refused from then on. A process reference that names the old `bootId` reads as `
 5), so nothing of the old box is adopted or signalled. The target record ends when the session is
 closed.
 
+**The person's agent folder.** A box is new each time, so an agent in it would have no login and no
+earlier conversation. A template may therefore name one folder per person that is attached to every
+box started from that template for that person's sessions, at the place where the agent keeps its own
+files (owner decision).
+
+- Who creates and attaches it: the template's start step, on the server's machine, outside every
+  worktree; empty at first. The server passes only the person and the template. The person signs in
+  once, inside a box, through the agent's own sign-in.
+- AgentConsole never reads, lists, copies or changes what is in it, and no operation of section 7.1
+  reaches it.
+- What the boxes of one person share through it: the agent's login, and everything else the agent
+  keeps there, which for the agent looked at includes its settings, its answers to its own permission
+  questions, and its conversation records. The last is what lets a resumed session continue its
+  conversation in a new box (section 9.1 step 13).
+- What this costs a `restricted` box: the boxes of one person are no longer separate from each other.
+  An agent in one box can read that person's other conversations kept there, can use the login within
+  whatever the box may reach, and can change settings that the agent in the person's next box will
+  load. The wall between a box and the server's machine, and between persons, is unchanged: the
+  folder is never attached for another person, never to `local`, and never holds anything of the
+  server.
+- Two boxes using it at the same time worked in the PoC; it is not a guarantee of the agents.
+- A template without this folder is still valid: each box then needs its own sign-in, and a resume
+  starts a new conversation.
+
 A long-lived box holding several sessions is also expressible (register it like a machine), but
 sessions in one box are not isolated from each other. Starting a box is starting a local process
 under an operator's template; it is not a session starting a machine.
@@ -512,13 +552,22 @@ the child's folder or processes go to the child's target.
 | 6 | Session and worker records are written, with the parent link and the target | server | none |
 | 7 | The agent starts in the worktree; the server types the start command as it does today | child's target | `processes` (pty) |
 | 8 | The initial prompt, with the report-back instruction naming the parent, is delivered | child's target | `processes` input; a long body as in step 9 |
-| 9 | Parent to child message: the server stores the body (its copy is the record), writes a delivery copy on the child's target, and types the notice that names that copy | server, then child's target | `commands` (content over stdin), `processes` input |
-| 10 | Child to parent report: the child's agent calls the message tool; the server stores the body and delivers it to the parent as in step 9 (for a local parent: today's path) | server, then the parent's target | on the **parent's** target: `commands`, `processes` input |
+| 9 | Parent to child message: the server stores the body (its copy is the record), and types the notice that names the message; the agent reads the body through the command (section 7.1) | server, then child's target | `processes` input |
+| 10 | Child to parent report: the child's agent calls the message tool; the server stores the body and delivers it to the parent as in step 9 (for a local parent: today's path) | server, then the parent's target | on the **parent's** target: `processes` input |
 | 11 | Status | server, from its records and the activity state it derives from output | none |
 | 12 | Pause: the child's processes are stopped; the record is saved as paused; a per-session box is ended | child's target | `processes` stop |
-| 13 | Resume: (for a per-session box, a new box for the same target record, section 8.2;) the agent starts again; messages kept meanwhile are delivered | child's target | `processes` (pty), then as step 9 |
+| 13 | Resume: (for a per-session box, a new box for the same target record, section 8.2;) the server asks the child's target whether the conversation to continue exists, then the agent starts again, continuing it unless the answer is `absent`; messages kept meanwhile are delivered | child's target | `commands`, `processes` (pty), then as step 9 |
 | 14 | Close: processes stopped, record closed, a per-session box ended; the worktree stays | child's target | `processes` stop |
 | 15 | Remove the worktree: the open pull request check and the clean-up command run there as the session's owner, processes stop, the worktree is removed, the record is closed. The person's git-host login is on the target (section 6); where the check cannot run, removal without force is refused with the reason (owner to confirm) | child's target | `commands`, `processes` stop |
+
+**What a start or a resume answers.** The answer says what the server has seen, not what it asked
+for. After typing the start command the server waits, for a short bound, until the agent's start is
+settled, and answers one of three: started (the agent is running past its start); ended at start
+(the process exited inside the bound; the exit status and the last lines of output are in the
+answer); not settled yet (the bound passed; the status operation tells later). A call from a target
+is held for that bound like any held call (section 7). A session whose agent ended at start is not
+reported as active. For sessions on a target this applies from stage 3; for local sessions it would
+change what every parent is told today, so it is a separate decision (section 13).
 
 If a step after step 3 fails, what the earlier steps created (box, worktree, records) is undone,
 as the existing roll-back does for the worktree today.
@@ -612,6 +661,7 @@ asked in that time is held or kept, not dropped, up to the stated bounds.
 | Move a session to another target | not here: non-goal | not here: non-goal | not here: non-goal |
 | Entrance an agent uses to call any operation below (the "MCP tools" column means "agent entrances": same operations, same rules) | not here: people use the UI | do: MCP tool on `local`; the bundled command on a target (section 7.1). MCP on a target: not here, it needs a registration per agent that cannot carry the per-process secret. The bundled command on `local`: later step (section 12) | not here: REST is for the UI and operators |
 | Send a message to another session, related or not | do: the existing message control, unchanged | do: the existing tool, from every target including a `restricted` one, to any session; per-sender bounds and the restricted marking apply (section 8.1 rules 4 to 6) | do: the existing route |
+| Read the body of a message sent to the caller's session | not here: the body is for the agent, as today | do: on a target, through the bundled command (section 7.1); on `local` the file as today until step 3c | not here: REST is for the UI and operators |
 | Find a session to address | do: the existing lists | do: full listing for `trusted` and `local`; the narrow listing for `restricted` (section 8.1 rule 3) | do: the existing routes |
 | Create and operate a child session (status, pause, resume, restart, close, remove worktree) | do: the existing session controls, unchanged | do: the existing tools, from every target; from a `restricted` target for the caller's own children only (section 9) | do: the existing routes |
 | While unreachable: send a message to the session | not here: typing is input (next row) | do: accepted and kept, delivered on return (section 9.3) | do: same as MCP, where a route sends a message |
@@ -655,8 +705,15 @@ asked in that time is held or kept, not dropped, up to the stated bounds.
    recovery, the choice at session creation, and a function that needs a process on the server's
    machine, which takes the local form of the process reference (each such function is listed in
    this document with the stage that ports it).
-   Known so far, both ported in stage 4: finding the agent's current conversation, and the wait for
-   the agent's folder-trust question.
+   Known so far, both ported in stage 4: finding the conversation the agent is in right now (by its
+   process), and the wait for the agent's folder-trust question. Until then a session on a target
+   keeps the conversation id it was started with.
+   The question "does the conversation to continue exist" is **not** one of them. It is asked on
+   every resume, and it is made of a spawn and a read as the session's user, so from stage 1 it
+   goes through the session's target like any other, and from stage 2 it is answered on the target.
+   Its three answers keep their meaning there: `exists` and `unknown` continue the conversation;
+   only `absent` starts a new one under the same id. An unreachable target never reaches the
+   question: the resume is refused as retryable (section 9.3).
 2. **Runner and remote targets: terminal and agent workers, worktree create and remove on the
    target.** Tables for targets and repository locations, the session's target column (DDL: owner
    gate), the picker and the unreachable state. **Not offered to users on its own**: an agent on a
@@ -689,9 +746,22 @@ targets apart by a path prefix and gave `local` no ports, and 31 places in 17 fi
 implementation asked which target they were on. By reading, most of them become one uniform call
 once `local` implements the same ports; stage 1 is where that is proven.
 
-Not exercised: a real agent; a separate machine; encryption; more than one OS user; guard 2 of
-section 7; processes left by an earlier runner boot; the activity state right after adoption (it
-started as idle until new output came); a stop of the server between its own text and the stored
+Run again the same day with the built-in terminal agent in place of the stand-in, in short-lived
+boxes with the person's agent folder of section 8.2. One sign-in served two boxes used at the same
+time and a box that was made again. Lines 1 to 5 passed. Lines 7 and 8 passed **except resume**: the
+question "does the conversation to continue exist" was answered on the server's machine, which has no
+record of a conversation on a target, so a new conversation was started under an id the target
+already had, and the agent ended at once while the parent was told the session was active. Section
+9.1 (step 13 and "What a start or a resume answers") and stage 1 now place that question on the
+target and make the answer say what was seen. Also found: after adoption the activity state can miss
+a question that is on the screen until the screen is drawn again (section 5 item 4); and running
+unattended needs the person's allow rule for the command, and a second permission to read a
+delivered message outside the work folder (section 7.1). In that run the local side of lines 5 and 7
+was still the stand-in, and worktrees were removed with force.
+
+Not exercised: a second kind of agent; the agent's own sandbox inside a box; a separate machine; encryption; more than one OS user; guard 2 of
+section 7; processes left by an earlier runner boot; the redraw on
+adoption; reading a message through the command; the three answers of a start; a stop of the server between its own text and the stored
 number (section 4).
 
 ### PoC pass lines
@@ -739,8 +809,14 @@ box from a template first, which is stage 5 material and no new risk for the pro
   lets a shell command reach the runner's loopback address (both unverified); how embedded agents
   on a target call (stage 4).
 - Replay buffer size, and the wording of the gap marker.
-- How the agent learns its conversation id and how conversation carry-over reads transcripts for a
-  remote session (today these read the server's filesystem by pid) (unverified).
+- Which conversation an agent on a target is in right now, and how conversation carry-over reads
+  transcripts there (today both read the server's filesystem by process id): stage 4. Until then, an
+  agent on a target that moves to another conversation inside its own process is resumed into the
+  one it was started with.
+- The bound for settling a start (section 9.1), and whether local sessions get the same three
+  answers (today's local answer is unverified): an owner decision.
+- Whether a `restricted` template should have the person's agent folder (section 8.2), given what it
+  costs there: decided before stage 5.
 - Whether any deployment relies on calling the agent endpoint from another machine (unverified);
   if so, section 7 guard 1 needs a second, always-verified listener for it.
 - How a restricted box gets its repository (section 8 line 8). Candidates: a clone of its own
