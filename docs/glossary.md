@@ -522,6 +522,10 @@ One thing in a Claude Code `settings.json` layer that agent-console does not app
 **Proposed** (design doc only, not yet implemented). What an operator registers so that the server can start an isolated box for a session: how to start the box, its [label](#target-label), and its limits (boxes alive at once, live children per session, depth).
 - **See:** [Execution Targets design](design/execution-targets.md#82-three-placements)
 
+### Person's agent folder
+**Proposed** (design doc only, not yet implemented). One folder per person that a [target template](#target-template) may name; it is attached to every box started from that template for that person's sessions, at the place where the agent keeps its own files, so that one sign-in and the conversation records outlive the box. AgentConsole never reads or copies its contents. The boxes of one person share it, so it weakens the separation between them.
+- **See:** [Execution Targets design](design/execution-targets.md#82-three-placements)
+
 ### Target label
 **Proposed** (design doc only, not yet implemented). How far the server trusts an [execution target](#execution-target): `trusted` or `restricted`. It decides which [tool classes](#tool-class) a session there may use and how its messages are marked. The server records it; it does not create the isolation.
 - **See:** [Execution Targets design](design/execution-targets.md#81-tools-called-from-a-target)
