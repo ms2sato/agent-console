@@ -1020,7 +1020,7 @@ describe('ConversationCarryOver', () => {
       expect(await homes.files(TO)).toEqual([transcriptPathOf(ID)]);
       // The probe starts the loop entry, which must never fetch a package at run time.
       expect(commands.filter((command) => command.includes('--probe-session'))).toEqual([
-        expect.stringContaining("'--no-install' '" + EMBEDDED_ENTRY + "' '--probe-session'"),
+        expect.stringContaining("'--config=/dev/null' '--no-env-file' '--no-install' '" + EMBEDDED_ENTRY + "' '--probe-session'"),
       ]);
     }, 30_000);
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'bun:test';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as path from 'node:path';
@@ -50,6 +50,17 @@ async function isolatedGitEnv(): Promise<Record<string, string>> {
 const HOME = '/home/sandbox-context-test-user';
 
 describe('resolveSandboxContext', () => {
+  it('runs git in the given directory, not the process directory', async () => {
+    const dir = await realpath(await mkTmp('sandbox-context-cwd-'));
+    Bun.spawnSync(['git', 'init'], { cwd: dir, env: await isolatedGitEnv(), stdout: 'ignore', stderr: 'ignore' });
+
+    const result = await resolveSandboxContext(dir, { homeDirImpl: () => HOME });
+
+    expect(process.cwd()).not.toBe(dir);
+    expect(result.gitDir).toBe(join(dir, '.git'));
+    expect(result.gitRedirectFile).toBeNull();
+  });
+
   it('returns the homeDir from homeDirImpl and resolves no git overlay for a "not a git repository" cwd, without throwing', async () => {
     const dir = await mkTmp('sandbox-context-no-git-');
     const result = await resolveSandboxContext(dir, { homeDirImpl: () => HOME });

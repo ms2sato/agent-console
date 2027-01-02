@@ -93,7 +93,7 @@ No wire change accompanies this split: `engine` literals are unchanged, no schem
 
 ### 3.4 Which Claude Code binary runs
 
-The SDK is a library that starts a separate Claude Code program. This engine runs **the Claude Code that the executing account already has installed** (owner decision, 2026-12-26, Issue [#2535](https://github.com/ms2sato/agent-console/issues/2535)), the same program its terminal agent runs. The server ships no copy of it, and nothing is fetched at run time: the loop process is started with `bun --no-install`.
+The SDK is a library that starts a separate Claude Code program. This engine runs **the Claude Code that the executing account already has installed** (owner decision, 2026-12-26, Issue [#2535](https://github.com/ms2sato/agent-console/issues/2535)), the same program its terminal agent runs. The server ships no copy of it, and nothing is fetched at run time: the loop process is started with `bun` and `SESSION_BUN_FLAGS`, which include `--no-install`.
 
 **Resolver.** One function in `packages/embedded-agent/src/`, run by the loop, which already runs as the executing user. No shell. In order:
 

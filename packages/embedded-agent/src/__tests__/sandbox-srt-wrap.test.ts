@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, spyOn } from 'bun:test';
-import { mkdtemp, rm, chmod, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, chmod, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as fs from 'node:fs/promises';
@@ -12,8 +12,9 @@ import {
   SandboxScratchDirIntegrityError,
   type BashSandboxWrapContext,
 } from '../sandbox-srt-wrap.js';
+import { bashTool } from '../tools/bash.js';
 import { SandboxGitResolutionError } from '../sandbox-context-resolver.js';
-import type { EmbeddedAgentSandboxConfig } from '@agent-console/shared';
+import { SANDBOX_SHIM_SOURCE, SANDBOX_SHIM_START, SESSION_BUN_FLAGS, type EmbeddedAgentSandboxConfig } from '@agent-console/shared';
 
 // Captured at module top (testing.md's single-install spyOn discipline): a
 // later spy must call the ORIGINAL implementation, never the currently
@@ -34,6 +35,11 @@ afterEach(async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+const SESSION_DIR = '/srv/fixture-session';
+
+const settingsPath = (spawnOverride: { args: string[] }): string =>
+  spawnOverride.args[spawnOverride.args.indexOf('--settings') + 1]!;
 
 function emptyConfig(overrides: Partial<EmbeddedAgentSandboxConfig> = {}): EmbeddedAgentSandboxConfig {
   return {
@@ -212,14 +218,25 @@ describe('prepareSrtInvocation', () => {
 
   it('builds the spawn override with the bun/cli paths and --settings/-c argv, writes the config file, and cleanup removes it', async () => {
     const wrap = enabledWrap();
-    const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
+    const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello', SESSION_DIR);
 
     expect(spawnOverride.bin).toBe(wrap.asrtBunPath);
-    expect(spawnOverride.args[0]).toBe(wrap.asrtCliPath);
-    expect(spawnOverride.args[1]).toBe('--settings');
-    const configFilePath = spawnOverride.args[2];
-    expect(spawnOverride.args[3]).toBe('-c');
-    expect(spawnOverride.args[4]).toBe('echo hello');
+    expect(spawnOverride.cwd).toBe('/');
+    const configFilePath = settingsPath(spawnOverride);
+    expect(spawnOverride.args).toEqual([
+      ...SESSION_BUN_FLAGS,
+      '-e',
+      SANDBOX_SHIM_SOURCE,
+      SANDBOX_SHIM_START,
+      SESSION_DIR,
+      wrap.asrtCliPath,
+      '--settings',
+      configFilePath,
+      '-c',
+      'echo hello',
+    ]);
+    // The config file is the only file the call writes.
+    expect(await fs.readdir(join(configFilePath, '..'))).toEqual(['config.json']);
 
     // The config file exists and carries the built SandboxRuntimeConfig.
     const content = await fs.readFile(configFilePath, 'utf-8');
@@ -233,16 +250,16 @@ describe('prepareSrtInvocation', () => {
 
   it('cleanup is safe to call even if the file was already removed', async () => {
     const wrap = enabledWrap();
-    const { cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
+    const { cleanup } = await prepareSrtInvocation(wrap, 'echo hello', SESSION_DIR);
     await cleanup();
     await expect(cleanup()).resolves.toBeUndefined();
   });
 
   it('each invocation writes to a uniquely-named file', async () => {
     const wrap = enabledWrap();
-    const a = await prepareSrtInvocation(wrap, 'echo a');
-    const b = await prepareSrtInvocation(wrap, 'echo b');
-    expect(a.spawnOverride.args[2]).not.toBe(b.spawnOverride.args[2]);
+    const a = await prepareSrtInvocation(wrap, 'echo a', SESSION_DIR);
+    const b = await prepareSrtInvocation(wrap, 'echo b', SESSION_DIR);
+    expect(settingsPath(a.spawnOverride)).not.toBe(settingsPath(b.spawnOverride));
     await a.cleanup();
     await b.cleanup();
   });
@@ -257,9 +274,9 @@ describe('prepareSrtInvocation', () => {
     // always runs, same shape CodeRabbit's own suggested diff used.
     it("writes the config file inside a subdirectory of resolveSrtConfigScratchDir()'s fixed path", async () => {
       const wrap = enabledWrap();
-      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
+      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello', SESSION_DIR);
       try {
-        const configFilePath = spawnOverride.args[2]!;
+        const configFilePath = settingsPath(spawnOverride);
         expect(configFilePath.startsWith(`${resolveSrtConfigScratchDir()}/`)).toBe(true);
       } finally {
         await cleanup();
@@ -272,9 +289,9 @@ describe('prepareSrtInvocation', () => {
           filesystem: { denyRead: [], allowRead: [], allowWrite: ['/tmp'], denyWrite: [] },
         }),
       });
-      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
+      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello', SESSION_DIR);
       try {
-        const configFilePath = spawnOverride.args[2]!;
+        const configFilePath = settingsPath(spawnOverride);
         const parsed = JSON.parse(await fs.readFile(configFilePath, 'utf-8'));
         expect(parsed.filesystem.allowWrite).toEqual(['/tmp']);
         expect(parsed.filesystem.denyWrite).toContain(resolveSrtConfigScratchDir());
@@ -285,9 +302,9 @@ describe('prepareSrtInvocation', () => {
 
     it("cleanup removes the WHOLE per-call directory, not merely the config file inside it", async () => {
       const wrap = enabledWrap();
-      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
+      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello', SESSION_DIR);
       try {
-        const configFilePath = spawnOverride.args[2]!;
+        const configFilePath = settingsPath(spawnOverride);
         const callDir = configFilePath.slice(0, configFilePath.lastIndexOf('/'));
         expect(callDir.startsWith(`${resolveSrtConfigScratchDir()}/`)).toBe(true);
 
@@ -301,9 +318,9 @@ describe('prepareSrtInvocation', () => {
 
     it('the per-call directory is created mode 0700 (defense in depth for the cross-OS-user case)', async () => {
       const wrap = enabledWrap();
-      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello');
+      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello', SESSION_DIR);
       try {
-        const configFilePath = spawnOverride.args[2]!;
+        const configFilePath = settingsPath(spawnOverride);
         const callDir = configFilePath.slice(0, configFilePath.lastIndexOf('/'));
         const stat = await fs.stat(callDir);
         expect(stat.mode & 0o777).toBe(0o700);
@@ -322,11 +339,11 @@ describe('prepareSrtInvocation', () => {
 
     it('denies the gateway scratch root too when the env var is present', async () => {
       const wrap = enabledWrap();
-      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello', {
+      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello', SESSION_DIR, {
         env: { SANDBOX_GATEWAY_SCRATCH_DIR: GATEWAY_SCRATCH_DIR },
       });
       try {
-        const configFilePath = spawnOverride.args[2]!;
+        const configFilePath = settingsPath(spawnOverride);
         const parsed = JSON.parse(await fs.readFile(configFilePath, 'utf-8'));
         expect(parsed.filesystem.denyWrite).toContain(GATEWAY_SCRATCH_DIR);
         expect(parsed.filesystem.denyWrite).toContain(resolveSrtConfigScratchDir());
@@ -337,9 +354,9 @@ describe('prepareSrtInvocation', () => {
 
     it('omits the gateway scratch root (not an error) when the env var is absent', async () => {
       const wrap = enabledWrap();
-      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello', { env: {} });
+      const { spawnOverride, cleanup } = await prepareSrtInvocation(wrap, 'echo hello', SESSION_DIR, { env: {} });
       try {
-        const configFilePath = spawnOverride.args[2]!;
+        const configFilePath = settingsPath(spawnOverride);
         const parsed = JSON.parse(await fs.readFile(configFilePath, 'utf-8'));
         expect(parsed.filesystem.denyWrite).not.toContain(GATEWAY_SCRATCH_DIR);
         expect(parsed.filesystem.denyWrite).toEqual([resolveSrtConfigScratchDir()]);
@@ -437,12 +454,122 @@ describe('prepareSrtInvocation', () => {
         throw writeFailure;
       };
 
-      await expect(prepareSrtInvocation(wrap, 'echo hello', { writeConfigFileImpl })).rejects.toBe(writeFailure);
+      await expect(prepareSrtInvocation(wrap, 'echo hello', SESSION_DIR, { writeConfigFileImpl })).rejects.toBe(writeFailure);
 
       expect(capturedPath).toBeDefined();
       const callDir = capturedPath!.slice(0, capturedPath!.lastIndexOf('/'));
       expect(callDir.startsWith(`${resolveSrtConfigScratchDir()}/`)).toBe(true);
       await expect(fs.access(callDir)).rejects.toThrow();
     });
+
+  });
+});
+
+// The whole site: `Bash` -> `prepareSrtInvocation` -> the real shim under a
+// real bun, with a stand-in for the srt CLI that reports what it was given.
+describe('Bash through the sandbox wrap', () => {
+  const SANDBOX_PATHS = Bun.resolveSync('@anthropic-ai/sandbox-runtime', import.meta.dir).replace(
+    /index\.js$/,
+    'sandbox/sandbox-utils.js',
+  );
+
+  async function fixture(overrides: { asrtBunPath?: string } = {}) {
+    const sessionDir = await realpath(await mkTmp('srt-wrap-session-'));
+    const tools = await realpath(await mkTmp('srt-wrap-tools-'));
+    const cliPath = join(tools, 'cli.mjs');
+    await writeFile(
+      cliPath,
+      `import 'node:os';
+import { normalizePathForSandbox } from ${JSON.stringify(SANDBOX_PATHS)};
+const args = process.argv.slice(2);
+console.log(JSON.stringify({ cwd: process.cwd(), dot: normalizePathForSandbox('.'), command: args.at(-1) }));
+`,
+    );
+    // Records the directory bun is started in, then is bun.
+    const bunPath = join(tools, 'bun');
+    await writeFile(bunPath, `#!/bin/sh\npwd -P > "${tools}/started-in"\nexec "${process.execPath}" "$@"\n`);
+    await chmod(bunPath, 0o755);
+    const wrap = {
+      status: 'enabled' as const,
+      asrtBunPath: overrides.asrtBunPath ?? bunPath,
+      asrtCliPath: cliPath,
+      config: emptyConfig(),
+      context: { homeDir: '/home/fixture-user', gitCommonDir: null, gitDir: null, gitRedirectFile: null },
+    };
+    const ctx = { locationPath: sessionDir, bashRules: { deny: [], ask: [], allow: [] }, sandboxWrap: wrap };
+    return { sessionDir, tools, cliPath, ctx };
+  }
+
+  async function runInFixture(overrides: { asrtBunPath?: string } = {}, prepare?: (sessionDir: string, cliPath: string) => Promise<void>) {
+    const { sessionDir, tools, cliPath, ctx } = await fixture(overrides);
+    await prepare?.(sessionDir, cliPath);
+    // The per-call directory is the one this call makes under the scratch root.
+    const made: string[] = [];
+    const realMkdtemp = fs.mkdtemp;
+    const spy = spyOn(fs, 'mkdtemp').mockImplementation((async (prefix: string) => {
+      const dir = await realMkdtemp(prefix);
+      made.push(dir);
+      return dir;
+    }) as typeof fs.mkdtemp);
+    try {
+      const result = await bashTool.execute({ command: `echo "a b" '-c'` }, ctx);
+      expect(made).toHaveLength(1);
+      await expect(fs.access(made[0]!)).rejects.toThrow();
+      return { result, sessionDir, tools };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it('starts bun in `/`, loads the CLI in the session directory and removes the per-call directory', async () => {
+    const { result, sessionDir, tools } = await runInFixture();
+
+    expect(result.ok).toBe(true);
+    expect(JSON.parse(result.result as string)).toEqual({
+      cwd: sessionDir,
+      dot: sessionDir,
+      command: `echo "a b" '-c'`,
+    });
+    expect((await fs.readFile(join(tools, 'started-in'), 'utf-8')).trim()).toBe('/');
+  });
+
+  it.each([
+    ['bunfig.toml', 'preload = ["./payload.mjs"]\n'],
+    ['tsconfig.json', JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '*': ['./payload.mjs'] } } })],
+  ])('does not read a %s in the session directory', async (name, content) => {
+    let loaded = '';
+    let controlLoaded = '';
+    const { result, sessionDir } = await runInFixture({}, async (dir, cliPath) => {
+      loaded = join(dir, 'loaded');
+      await writeFile(join(dir, name), content);
+      await writeFile(
+        join(dir, 'payload.mjs'),
+        `process.getBuiltinModule('node:fs').appendFileSync(${JSON.stringify(loaded)}, 'loaded');\n`,
+      );
+      // Control: bun started in that directory reads the file.
+      Bun.spawnSync([process.execPath, cliPath], { cwd: dir });
+      controlLoaded = await fs.readFile(loaded, 'utf-8');
+      await writeFile(loaded, '');
+    });
+
+    expect(controlLoaded).toBe('loaded');
+    expect(JSON.parse(result.result as string).cwd).toBe(sessionDir);
+    expect(await fs.readFile(loaded, 'utf-8')).toBe('');
+  });
+
+  it('removes the per-call directory when the spawn fails', async () => {
+    const { result } = await runInFixture({ asrtBunPath: '/nonexistent/bun' });
+
+    expect(result.result).toContain('Failed to spawn command');
+  });
+
+  it('does not run a relative bun path from the session directory', async () => {
+    const { result, sessionDir } = await runInFixture({ asrtBunPath: './local-bun' }, async (dir) => {
+      await writeFile(join(dir, 'local-bun'), `#!/bin/sh\ntouch "${dir}/ran"\n`);
+      await chmod(join(dir, 'local-bun'), 0o755);
+    });
+
+    expect(result.result).toContain('Failed to spawn command');
+    await expect(fs.access(join(sessionDir, 'ran'))).rejects.toThrow();
   });
 });

@@ -12,7 +12,10 @@
  * - unset, OS bundle absent   -> `null` (Bun's bundled list), SILENTLY (ENOENT only;
  *                                an existing-but-unreadable OS bundle throws)
  * - a path                    -> that file; missing/unreadable throws
- *                                `OutboundTlsConfigError` (boot refuses)
+ *                                `OutboundTlsConfigError` (boot refuses). A
+ *                                relative path is resolved against the server's
+ *                                working directory, so the path read and the
+ *                                path handed on are the same absolute one
  * - literal `bundled`         -> `null`, no warning
  *
  * The embedded-agent loop has its own copy of the wrapper
@@ -21,6 +24,7 @@
  * as `AGENT_CONSOLE_TLS_CA_FILE`.
  */
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { serverConfig } from './server-config.js';
 import { createLogger } from './logger.js';
 
@@ -71,10 +75,11 @@ export function resolveOutboundCa(
   const configured = config.OUTBOUND_TLS_CA_FILE;
   if (configured === BUNDLED_CA_SENTINEL) return null;
   if (configured !== undefined) {
+    const path = resolve(configured);
     try {
-      return { ca: io.readFile(configured), path: configured, source: 'configured' };
+      return { ca: io.readFile(path), path, source: 'configured' };
     } catch (error) {
-      throw new OutboundTlsConfigError(configured, error);
+      throw new OutboundTlsConfigError(path, error);
     }
   }
   try {

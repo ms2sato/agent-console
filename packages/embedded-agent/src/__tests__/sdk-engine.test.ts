@@ -34,6 +34,7 @@ import type {
   SDKUserMessage,
   SyncHookJSONOutput,
 } from '@anthropic-ai/claude-agent-sdk';
+import { query } from '@anthropic-ai/claude-agent-sdk';
 import {
   createSdkCompactTool,
   createSdkTodoWriteTool,
@@ -1164,6 +1165,25 @@ describe('SdkEngine — construction seam containment (Pin 1(b))', () => {
 // ---------------------------------------------------------------------------
 
 describe('spawnClaudeCodeProcess', () => {
+  it('starts the process in the given directory', async () => {
+    const dir = await fsPromises.realpath(await fsPromises.mkdtemp(join(os.tmpdir(), 'ea-claude-cwd-')));
+    try {
+      const child = spawnClaudeCodeProcess({
+        command: 'pwd',
+        args: ['-P'],
+        cwd: dir,
+        env: process.env as Record<string, string | undefined>,
+        signal: new AbortController().signal,
+      });
+      let output = '';
+      child.stdout.on('data', (chunk) => (output += String(chunk)));
+      await new Promise<void>((resolve) => child.stdout.on('end', () => resolve()));
+      expect(output).toBe(`${dir}\n`);
+    } finally {
+      await fsPromises.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('spawns the given command via node:child_process.spawn and returns a kill/on-capable handle', async () => {
     const controller = new AbortController();
     const child = spawnClaudeCodeProcess({
@@ -5325,5 +5345,47 @@ describe('SdkEngine — credential-source event', () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Which command the SDK starts, and where
+// ---------------------------------------------------------------------------
+
+describe('SdkEngine — the claude process', () => {
+  const sessionDir = '/tmp/ac-session-dir';
+
+  function engineOptions(): Options {
+    const { queryFn, captured } = makeFakeQuery([]);
+    new SdkEngine(baseDeps({ queryFn, cwd: sessionDir }));
+    return captured.options!;
+  }
+
+  it('is given the session directory as cwd', () => {
+    expect(process.cwd()).not.toBe(sessionDir);
+    expect(engineOptions().cwd).toBe(sessionDir);
+  });
+
+  it('is started by the SDK with the resolved Claude Code path as the command, not bun, in the session directory', async () => {
+    const calls: Array<{ command: string; cwd?: string }> = [];
+    const prompt = (async function* (): AsyncGenerator<SDKUserMessage, void> {
+      await new Promise<never>(() => {});
+    })();
+
+    // The real SDK, with the spawn itself replaced: nothing is started.
+    const running = query({
+      prompt,
+      options: {
+        ...engineOptions(),
+        spawnClaudeCodeProcess: (options) => {
+          calls.push({ command: options.command, cwd: options.cwd });
+          return spawnClaudeCodeProcess({ ...options, command: 'true', args: [], cwd: '/' });
+        },
+      },
+    });
+    for (let i = 0; i < 100 && calls.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+    running.close();
+
+    expect(calls).toEqual([{ command: '/opt/test/claude', cwd: sessionDir }]);
   });
 });

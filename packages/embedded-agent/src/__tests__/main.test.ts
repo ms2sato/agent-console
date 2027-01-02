@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { afterAll, describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { access, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
@@ -50,6 +50,20 @@ async function makeTempDir(): Promise<string> {
   tempDirs.push(dir);
   return dir;
 }
+
+// The loop requires the `init` directory to exist, so tests that name a
+// distinct one get a real one.
+const sessionDirRoot = mkdtempSync(join(tmpdir(), 'embedded-agent-main-session-'));
+afterAll(() => rm(sessionDirRoot, { recursive: true, force: true }));
+function makeSessionDir(name: string): string {
+  const dir = join(sessionDirRoot, name);
+  mkdirSync(dir);
+  return dir;
+}
+const workDir = makeSessionDir('work');
+const agentsWorkDir = makeSessionDir('agents-work');
+const sandboxWiringDir = makeSessionDir('sandbox-wiring');
+const bashRulesWiringDir = makeSessionDir('bash-rules-wiring');
 
 const initCommand = (overrides: Record<string, unknown> = {}) =>
   JSON.stringify({
@@ -258,6 +272,75 @@ describe('runLoop — protocol enforcement', () => {
     expect(await runLoop(io, makeFactories())).toBe(0);
     expect(errors.some((e) => e.includes('unknown type'))).toBe(true);
   });
+});
+
+describe('runLoop — session directory check', () => {
+  const sdkInitAt = (cwd: string) =>
+    JSON.stringify({
+      v: 1,
+      type: 'init',
+      compaction: { auto: false },
+      engine: 'claude-sdk',
+      allowedProjectMcpServers: [],
+      disableClaudeAiConnectors: false,
+      sandboxConfig: null,
+      mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
+      provider: { model: 'claude-sonnet-5' },
+      context: { sessionId: 's', workerId: 'w', cwd },
+      maxToolIterations: 5,
+    });
+  const openaiInitAt = (cwd: string) => initCommand({ context: { sessionId: 's', workerId: 'w', cwd } });
+  const fatalFor = (cwd: string) => ({ v: 1, type: 'fatal', message: `Session directory does not exist: ${cwd}` }) as const;
+
+  for (const [engine, initAt] of [
+    ['openai-api', openaiInitAt],
+    ['claude-sdk', sdkInitAt],
+  ] as const) {
+    it(`${engine}: emits fatal and exits 1 before anything else starts`, async () => {
+      const missing = join(await makeTempDir(), 'missing');
+      const started: string[] = [];
+      const { io, events } = makeIo([initAt(missing)]);
+      const code = await runLoop(
+        io,
+        makeFactories({
+          createMcpClient: () => {
+            started.push('mcp');
+            return new StubMcpClient();
+          },
+          createSdkEngine: () => {
+            started.push('sdk-engine');
+            return new NoopEngine();
+          },
+          resolveClaudeCode: async () => {
+            started.push('claude-code');
+            return { path: '/opt/test/claude', version: '2.1.300' };
+          },
+          loadInstructions: async () => {
+            started.push('instructions');
+            return { segments: [] };
+          },
+        }),
+      );
+
+      expect(code).toBe(1);
+      expect(events).toEqual([fatalFor(missing)]);
+      expect(started).toEqual([]);
+    });
+  }
+
+  it('the real loop process writes the fatal line and exits 1', async () => {
+    const missing = join(await makeTempDir(), 'missing');
+    const child = Bun.spawn([process.execPath, mainPath], {
+      cwd: '/',
+      stdin: new Blob([`${openaiInitAt(missing)}\n`]),
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe(`${JSON.stringify(fatalFor(missing))}\n`);
+  }, 30_000);
 });
 
 describe('runLoop — lifecycle', () => {
@@ -1851,7 +1934,7 @@ describe('runLoop — claude-sdk resume pre-flight (R1)', () => {
       sandboxConfig: null,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
-      context: { sessionId: 's', workerId: 'w', cwd: '/tmp/work' },
+      context: { sessionId: 's', workerId: 'w', cwd: workDir },
       maxToolIterations: 5,
       ...(resume !== undefined ? { resume } : {}),
     });
@@ -1910,7 +1993,7 @@ describe('runLoop — claude-sdk resume pre-flight (R1)', () => {
     expect(capturedDeps?.resume).toBe('sess-live');
     // The `dir` hint is the worker's own cwd -- it scopes the lookup to this
     // project instead of searching every one on the host.
-    expect(preflightCalls).toEqual([{ id: 'sess-live', cwd: '/tmp/work' }]);
+    expect(preflightCalls).toEqual([{ id: 'sess-live', cwd: workDir }]);
     expect(events.filter((e) => e.type === 'sdk-resume-failed')).toHaveLength(0);
   });
 
@@ -2762,7 +2845,7 @@ describe('runLoop — claude-sdk engine: MCP/agents discovery wiring (epic #1636
     let capturedDeps: SdkEngineDeps | undefined;
     let capturedArgs: [string, Array<{ name: string; hash: string }>] | undefined;
     const { io } = makeIo([
-      claudeSdkInitCommand({ context: { sessionId: 's', workerId: 'w', cwd: '/tmp/work' }, allowedProjectMcpServers: [{ name: 'my-server', hash: 'h1' }] }),
+      claudeSdkInitCommand({ context: { sessionId: 's', workerId: 'w', cwd: workDir }, allowedProjectMcpServers: [{ name: 'my-server', hash: 'h1' }] }),
       JSON.stringify({ v: 1, type: 'shutdown' }),
     ]);
     const factories = makeFactories({
@@ -2777,7 +2860,7 @@ describe('runLoop — claude-sdk engine: MCP/agents discovery wiring (epic #1636
     });
 
     expect(await runLoop(io, factories)).toBe(0);
-    expect(capturedArgs).toEqual(['/tmp/work', [{ name: 'my-server', hash: 'h1' }]]);
+    expect(capturedArgs).toEqual([workDir, [{ name: 'my-server', hash: 'h1' }]]);
     // Architect ruling (B): the map holds EVERY allowed/pending entry
     // (never `rejected-reserved`/`invalid`), keyed by name.
     expect(capturedDeps?.discoveredProjectMcpServers).toEqual(
@@ -2874,7 +2957,7 @@ describe('runLoop — claude-sdk engine: MCP/agents discovery wiring (epic #1636
     const { io } = makeIo([
       claudeSdkInitCommand({
         enabledTools: ['Read', 'Task'],
-        context: { sessionId: 's', workerId: 'w', cwd: '/tmp/agents-work' },
+        context: { sessionId: 's', workerId: 'w', cwd: agentsWorkDir },
         allowedProjectMcpServers: [{ name: 'my-server', hash: 'h1' }],
       }),
       JSON.stringify({ v: 1, type: 'shutdown' }),
@@ -2892,7 +2975,7 @@ describe('runLoop — claude-sdk engine: MCP/agents discovery wiring (epic #1636
     });
 
     expect(await runLoop(io, factories)).toBe(0);
-    expect(capturedArgs?.[0]).toBe('/tmp/agents-work');
+    expect(capturedArgs?.[0]).toBe(agentsWorkDir);
     expect([...(capturedArgs?.[1] ?? [])]).toEqual(['my-server']);
     expect(capturedDeps?.agents).toEqual({ reviewer: { description: 'reviews code', prompt: 'You review code.' } });
   });
@@ -3200,7 +3283,7 @@ describe('runLoop — claude-sdk engine: sandboxOptions wiring (Layer 2 PR D2, #
       sandboxConfig,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
-      context: { sessionId: 's', workerId: 'w', cwd: '/tmp/sandbox-wiring' },
+      context: { sessionId: 's', workerId: 'w', cwd: sandboxWiringDir },
       maxToolIterations: 5,
     });
 
@@ -3220,7 +3303,7 @@ describe('runLoop — claude-sdk engine: sandboxOptions wiring (Layer 2 PR D2, #
     const { io } = makeIo([claudeSdkInitCommand(null)]);
 
     expect(await runLoop(io, factories)).toBe(0);
-    expect(buildSandboxOptionsCalls).toEqual([[null, '/tmp/sandbox-wiring']]);
+    expect(buildSandboxOptionsCalls).toEqual([[null, sandboxWiringDir]]);
     expect(capturedDeps?.sandboxOptions).toBeUndefined();
   });
 
@@ -3253,7 +3336,7 @@ describe('runLoop — claude-sdk engine: sandboxOptions wiring (Layer 2 PR D2, #
     const { io } = makeIo([claudeSdkInitCommand(resolvedConfig)]);
 
     expect(await runLoop(io, factories)).toBe(0);
-    expect(buildSandboxOptionsCalls).toEqual([[resolvedConfig, '/tmp/sandbox-wiring']]);
+    expect(buildSandboxOptionsCalls).toEqual([[resolvedConfig, sandboxWiringDir]]);
     expect(capturedDeps?.sandboxOptions).toEqual(builtSandboxOptions);
   });
 });
@@ -3270,7 +3353,7 @@ describe('runLoop — claude-sdk engine: bashRules wiring (Layer 2 PR F3b, #2373
       sandboxConfig,
       mcp: { baseUrl: 'http://mcp/local', token: 'tok' },
       provider: { model: 'claude-sonnet-5' },
-      context: { sessionId: 's', workerId: 'w', cwd: '/tmp/bash-rules-wiring' },
+      context: { sessionId: 's', workerId: 'w', cwd: bashRulesWiringDir },
       maxToolIterations: 5,
     });
 

@@ -380,6 +380,25 @@ Re-running:
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; any machine with bun).
 
+## Additional Verification: Session Bun Working-Directory Smoke
+
+PRs touching how a session's Bun processes are started must run `bun run build && bun scripts/smoke/check-session-bun-cwd.ts` locally before pushing: `packages/shared/src/utils/sandbox-shim.ts`, `packages/shared/src/utils/session-bun-flags.ts`, `packages/server/src/services/embedded-agent-loop-command.ts`, the loop spawn in `packages/server/src/services/embedded-agent-worker-service.ts`, `prepareSrtInvocation` in `packages/embedded-agent/src/sandbox-srt-wrap.ts`, the wrapped-command path in `packages/server/src/services/caller-command-execution.ts`, `packages/embedded-agent/src/session-directory.ts`, or a change of the Bun or `@anthropic-ai/sandbox-runtime` version.
+
+It checks that the session's Bun processes read no configuration from the working directory. It drives the real `EmbeddedAgentWorkerService.activate` for both engines, with the source entry and with the built bundle, and the gateway's `spawnCallerCommand` and `runCallerHookCommand`, each against configuration files the smoke puts inside its own scratch directory, and it checks that the sandbox's write and network refusals hold under the start shim. Every "after" cell has a control in the same run; a row whose control reads nothing is printed as `not measurable`. The script's header lists the proxies.
+
+**What runs where.**
+
+- **CI** (`scripts/smoke/__tests__/check-session-bun-cwd.run.test.ts`, under `test:scripts`): `--rows ci`, which is the `openai-api` loop with the files present at checkout, its HOME and XDG_CONFIG_HOME rows and the missing-directory row, for both entries. It needs only bun, `git` and `sh`. It fails when the control of a `bunfig.toml`, `tsconfig.json` or `jsconfig.json` row does not count. The wrapper builds its own bundle. The two wrap call sites are covered in CI by their real-process tests (`sandbox-srt-wrap.test.ts`, `caller-command-execution-real-process.test.ts`).
+- **Manual** (a full run): the `claude-sdk` loop rows, which need an installed Claude Code; every row whose files are written by a sandboxed command, every `embedded Bash wrap`, `run_process` and `repository hook` row and the sandbox refusals, which need `bwrap` able to create an unprivileged user namespace, `socat` and `rg`; the refusals also need `curl`. A full run does not skip when one is missing.
+- **Manual, elevated** (`--as <user>`): the CI set's loop rows, without the HOME and XDG_CONFIG_HOME ones, with another account as the session owner. It needs `AUTH_MODE=multi-user` and an account allowed to elevate, so run it only in a throwaway container of the verification image (`docker run --rm --network none`), with the sources to check copied over `/workspace` and the bundle built there.
+
+Re-running:
+
+- **Free: no account and no provider key** (the model is a local stub).
+- `--keep` leaves the scratch directory (`AC_SMOKE_KEEP=1` for the CI wrapper), `--scratch <dir>` places it, `--only loop` / `--only gateway` runs one half (the wrap reached through a worker then has no control).
+
+**Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; a machine with the tools above).
+
 ## Additional Verification: `claude-sdk` Background-Task Result Smoke
 
 PRs touching which `result` ends a turn in `packages/embedded-agent/src/sdk-engine.ts` (`isAnothersResult`, the silence timer, `pushUserMessage`), or bumping the SDK or the supported CLI version, must run `bun scripts/smoke/check-claude-sdk-background-result.ts` locally before pushing. A real `SdkEngine` drives the real CLI against the stub API: a resume with a stopped background task, and a message sent while the CLI writes its reply to a finished task. Each later message must get its own answer and that answer's result before `state: idle`; a run in which the CLI sends no result of its own for the task exits 2.
@@ -387,4 +406,3 @@ PRs touching which `result` ends a turn in `packages/embedded-agent/src/sdk-engi
 **Free (stub API, not billed; needs `claude` on `PATH`).** The CLI runs with an allowlisted environment and a scratch HOME; request bodies and paths are never printed. Claude Code 2.1.238 is not measured.
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; any machine with bun and the CLI).
-
