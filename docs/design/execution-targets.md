@@ -1,6 +1,6 @@
 # Execution Targets: run a session somewhere other than the server's machine
 
-Status: **proposal, nothing here is built.** The direction (a small program on the target, messages between any two sessions, operations from parent to child, a bundled command as the entrance on a target) was owner-approved 2027-01-02; a proof of concept (section 12, stage 0) comes next and may change this document. Written against `main` 1db72b86 by reading code. Statements marked (unverified) were not checked in code or by running anything. Names (`ExecutionTarget`, `runner`, table and column names) are proposals; each stage's user-visible parts and schema changes need the owner's confirmation before it is built.
+Status: **proposal, nothing here is built.** The direction (a small program on the target, messages between any two sessions, operations from parent to child, a bundled command as the entrance on a target) was owner-approved 2027-01-02; a throwaway proof of concept (section 12, stage 0) ran the same day and changed this document: the result is in section 12. Written against `main` 1db72b86 by reading code. Statements marked (unverified) were not checked in code or by running anything. Names (`ExecutionTarget`, `runner`, table and column names) are proposals; each stage's user-visible parts and schema changes need the owner's confirmation before it is built.
 
 ## 1. Goal
 
@@ -44,7 +44,10 @@ interface ExecutionTarget {
   readonly processes: ProcessPort;   // long-lived: PTY workers, piped subprocesses
   readonly commands: CommandPort;    // one-shot: run as a user in a folder, with stdin and a time limit
   readonly watches: WatchPort;       // "something under this folder changed"
-  reconcile(session: PersistedSession): Promise<ReconcileResult>;  // section 5
+  readonly layout: TargetLayout;     // where worktrees, prompt files and delivery copies go on this target
+  readonly reachability: Reachability; // current state, and an event when it changes; `local` is always reachable
+  readonly entrance: EntranceTexts;  // the lines a session is told to run (section 7.1)
+  recover(session: PersistedSession): RecoveredWorkers;  // returns at once (section 5)
   agentBaseUrl(): string;            // replaces the literal localhost URL given to agents
 }
 ```
@@ -57,8 +60,10 @@ interface ExecutionTarget {
 - `commands.run(...)` has the shape of today's `runAsUser` (user, command, cwd, stdin, env, time
   limit -> stdout, stderr, exit code, timed-out, cwd-failed). Git, file reads, the spawn-folder
   check, token and prompt file writes, worktree add and remove all already funnel into it when a
-  user is passed (`lib/git.ts` `gitExec`).
-- `watches` carries only "changed"; consumers re-read through `commands`.
+  user is passed (`lib/git.ts` `gitExec`). `commands` also answers "is this folder there" with
+  three outcomes: present, missing, cannot tell now.
+- `watches` carries only "changed"; consumers re-read through `commands`. Changes during a cut are
+  not reported, so after every reconnect the port emits one "may have changed" for each watch.
 
 **One implementation, two ways to reach it.** `LocalExecutionTarget` is a thin adapter over
 today's functions (`UserMode.spawnPty`, `runAsUser`, the file watcher). The runner is
@@ -94,11 +99,13 @@ sends requests, the runner sends replies and events. The PoC builds one directio
 | `resize`, `stop` (whole process tree) | `output` (processId, byte offset, bytes) |
 | `run` (one-shot command) | `exit` (processId, code, signal) |
 | `watch` / `unwatch` | `changed` (watchId) |
-| `list` | `gap` (processId, from, to): replay buffer overflowed |
-| `replay` (processId, from offset) | `agent-call` (processId, request): section 7 |
+| `replay` (processId, from offset) | `gap` (processId, from, to): replay buffer overflowed |
+| | `agent-call` (processId, request): section 7 |
 
 Handshake: `hello { protocolVersion, targetName, bootId }` authenticated by the target's key,
-answered with the server's instance id and the operations it offers (section 7). The
+answered with the server's instance id and the operations it offers (section 7). `hello` also
+carries the runner's processes, each with its output offset and last applied input number; there
+is no separate `list`. The
 server refuses a protocol version outside its supported range and refuses new sessions on a target
 whose runner is too old. The protocol has **its own version**, separate from `API_SCHEMA_VERSION`:
 the point of the design is that the server can be redeployed without restarting the runner, so
@@ -112,7 +119,7 @@ target. The runner is kept small so this is rare.
 The runner makes that statement true before it says it. Every process it starts carries a marker
 naming the runner and its boot. On start-up, **before `hello`**, the runner stops every process
 that carries a marker of an earlier boot (a crash can leave children behind). Symmetrically, after
-`list` the server tells the runner to stop any process its records say should not be running: one
+the `hello` exchange the server tells the runner to stop any process its records say should not be running: one
 it has no worker row for (a session closed while the target was unreachable, section 10), or one
 of a session recorded as paused (paused while unreachable, section 9.3).
 
@@ -123,13 +130,22 @@ of a session recorded as paused (paused while unreachable, section 9.3).
   it appended; delivery is at-least-once and the server drops what it already has, so the output
   file sees each byte once. If the buffer overflowed, the runner sends `gap`; the server writes one
   visible marker into the output and treats the screen state as unknown until new output arrives.
-  Where the server stores "last appended offset" durably is a PoC question.
+  The unit is bytes of the text as the runner decoded it: the runner decodes the stream (holding
+  an incomplete character), so both ends count alike. The server stores **one number per
+  process**, the output file's length minus the runner's offset; it changes only when the server
+  adds text of its own to the file.
+- **The server's own text.** Before the server adds such text it stores the intent: position,
+  length, and the number after it. At start-up it settles every stored intent before it appends
+  anything for that process, then stores the settled number in place of the intent: a file that
+  reaches position plus length takes the new number; a file that ends at the position keeps the
+  old one; anything between is cut back to the position and keeps the old one. (Reasoned from
+  code, not run; stage 2 tests it by stopping the server between the two writes.)
 - **Input.** Each `input` carries a per-process sequence number; the runner applies only the next
   number and reports the last applied one in `input-ack` and in the reconnect reply. While
   disconnected the server refuses user input (the UI shows the session as unreachable). An input
   whose fate is unknown at the cut is resolved on reconnect: resend only if not applied. No
   keystroke is typed twice. The server keeps no durable counter: after its own restart it
-  continues from the last applied number the runner reports in `list`.
+  continues from the last applied number the runner reports in `hello`.
 - **Disconnect is never exit.** Only an `exit` event or a changed `bootId` ends a process.
 
 ## 5. Server restart and reconciliation
@@ -144,15 +160,19 @@ healthy session. The protection is structural, not an `if` at each site:
    `type ProcessRef = { kind: 'local'; pid; startTime } | { kind: 'runner'; targetId; processId; bootId }`.
    Every function that signals or inspects an OS process takes the `local` variant only. Code
    holding a `runner` reference cannot reach `process.kill`; the compiler refuses it.
-2. **Start-up recovery asks the target.** `target.reconcile(session)` returns, per worker,
-   `running` (adopt), `gone` (with exit information if known) or `unreachable`. Today's orphan kill,
-   process sweep and folder check move, unchanged, inside `LocalExecutionTarget.reconcile`, which
-   always answers `gone` (nothing survives a server restart locally) and so leads to today's
-   auto-resume. The remote implementation answers from the runner's `list`.
+2. **Start-up does not wait for a target.** `target.recover(session)` returns at once.
+   `LocalExecutionTarget` does today's orphan stop, process sweep and folder check, unchanged, and
+   answers `gone` (nothing survives a server restart locally), which leads to today's auto-resume.
+   A runner target answers `pending`: the server builds the worker at once in the unreachable
+   state, and the `hello` exchange later settles it as `running` (adopt and replay) or `gone`
+   (today's restart path, with exit information if known). Nothing is typed and nothing is
+   signalled while it is pending.
 3. **Unreachable is a third outcome everywhere a folder or process is judged.** The keeper, the
-   lost-folder repair, conditional wakeups and the periodic orphan sweep judge through the target;
+   lost-folder repair, conditional wakeups, the periodic orphan sweep and the loading of repositories at
+   start-up judge through the target;
    an unreachable target yields "not now", never "missing" and never "stopped". Unreachable is held
-   in memory and shown; it writes nothing to the row.
+   in memory and shown; it writes nothing to the row. A repository whose folder is on a target that
+   cannot be reached is loaded from its record, never skipped.
 4. **Adopting a running process** is a new path in the worker manager: build the in-memory worker
    around an existing process, replay from the stored offset, rebuild the activity state from the
    output. No command is typed again. A process found mid-start (sentinel not yet seen) is stopped
@@ -273,8 +293,9 @@ caller runs and however it calls.
   build; a subcommand with no registry entry cannot exist. The command sends one request form, "call this operation
   with this input".
 - **On a target the runner provides everything.** The command ships inside the runner's build, so
-  it always matches the runner. At process start the runner puts it on the process's `PATH` and
-  sets the address (its loopback endpoint) and the path of the per-process secret file in the
+  it always matches the runner. At process start the runner makes it
+  findable **after the login shell's own start-up files have run** (they may replace `PATH`),
+  also gives its absolute path in the environment, and sets the address (its loopback endpoint) and the path of the per-process secret file in the
   environment. Nothing is written into the agent's own configuration, for any kind of agent, on
   any target. This is why the command, not MCP, is the entrance on a target: an MCP registration
   lives in each agent's own configuration, per place and per kind of agent, and cannot carry a
@@ -284,9 +305,12 @@ caller runs and however it calls.
   those its build does not know in one line, as needing a runner update, and answers the same when
   one is called. Within one protocol major an operation's input changes only in ways an older
   command can still call; an operation the server no longer has is refused by name.
-- **Which entrance a session is told to use** (the report-back instruction in a child's prompt,
-  the reply instruction in a message notice) is a value the session's target supplies, next to
-  `agentBaseUrl()`. Code that writes those texts has no branch on the kind of target.
+- **No text typed into a session names a path of the server's machine or an entrance the session
+  does not have.** This covers the initial prompt, a message notice, the digest of messages kept
+  while paused, and the reply instruction. Code that produces them builds a value (kind, sender,
+  references to bodies); the session's target writes the delivery copies and renders the text with
+  its own paths and its own entrance. Finished text is never rewritten, and there is no branch on
+  the kind of target.
 - **Bodies never travel as arguments.** A message body or a prompt is given on standard input or
   as a file; the command prints the answer as JSON and uses its exit code for failure.
 
@@ -482,7 +506,7 @@ the child's folder or processes go to the child's target.
 | 2 | The server resolves the caller, takes **the caller as the parent**, checks the tool class (8.1 rule 3), chooses the child's target (8.1 rule 2), checks the limits (9.2) and that the owner's OS account exists on that target (section 7) | server | none |
 | 3 | Only for a target template: the server starts a box and waits for its runner's `hello` | server's machine, operator's template | none |
 | 4 | Branch name: the caller's value, checked; when none is given, the name suggestion (a one-shot agent command today) runs on the child's target, or a generated name is used | child's target | `commands` |
-| 5 | Worktree and branch are created at the repository's location on the child's target (section 6); the repository's set-up command runs there | child's target | `commands` |
+| 5 | Worktree and branch are created at the repository's location on the child's target (section 6); the repository's template files are written into it through `commands`; the repository's set-up command runs there | child's target | `commands` |
 | 6 | Session and worker records are written, with the parent link and the target | server | none |
 | 7 | The agent starts in the worktree; the server types the start command as it does today | child's target | `processes` (pty) |
 | 8 | The initial prompt, with the report-back instruction naming the parent, is delivered | child's target | `processes` input; a long body as in step 9 |
@@ -492,7 +516,7 @@ the child's folder or processes go to the child's target.
 | 12 | Pause: the child's processes are stopped; the record is saved as paused; a per-session box is ended | child's target | `processes` stop |
 | 13 | Resume: (for a per-session box, a new box for the same target record, section 8.2;) the agent starts again; messages kept meanwhile are delivered | child's target | `processes` (pty), then as step 9 |
 | 14 | Close: processes stopped, record closed, a per-session box ended; the worktree stays | child's target | `processes` stop |
-| 15 | Remove the worktree: the clean-up command runs, processes stop, the worktree is removed, the record is closed | child's target | `commands`, `processes` stop |
+| 15 | Remove the worktree: the open pull request check and the clean-up command run there as the session's owner, processes stop, the worktree is removed, the record is closed. The person's git-host login is on the target (section 6); where the check cannot run, removal without force is refused with the reason (owner to confirm) | child's target | `commands`, `processes` stop |
 
 If a step after step 3 fails, what the earlier steps created (box, worktree, records) is undone,
 as the existing roll-back does for the worktree today.
@@ -543,6 +567,10 @@ match it (section 5).
 | Resume, restart the agent | Refused with a retryable reason: nothing can be started. |
 | Close, remove the worktree | Refused with a retryable reason. The folder is on the target and a child must not be dropped blind; the parent pauses it and removes it when the target is back. A person can still close the record only (section 10). |
 
+When a target returns, the server delivers what it kept for that target's sessions at once; it does
+not wait for the periodic retry. Every entrance refuses close and worktree removal by default while
+the target is unreachable; closing the record only is a person's explicit choice (section 10).
+
 The same holds the other way: a child's report to a parent whose target is unreachable is kept
 and delivered when it returns; a report to a paused parent is kept as it is today.
 
@@ -576,7 +604,7 @@ asked in that time is held or kept, not dropped, up to the stated bounds.
 | List targets and their state | do: target picker and a settings list (owner to confirm) | do: one read-only field on the existing session listing | do: `GET` list |
 | Choose the target for a new session | do: picker in the create dialog, default `local` (owner to confirm) | do: optional parameter on `delegate_to_worktree`, default = the caller's target (a fresh box of the same template for a per-session box); another target only if the caller's target lists it (section 8.1 rule 2, section 9.2) | do: optional field on session create |
 | See a session's target | do: label on the session (owner to confirm) | do: field on session status | do: field on the session |
-| See "unreachable" | do: a state distinct from paused and ended; input disabled (owner to confirm) | do: reported as a state; tools that need the process refuse with a retryable reason | do: field on the session |
+| See "unreachable" | do: a state distinct from paused and ended; input disabled; the worker's view shows the target's state separately from the browser's own connection, and a refused input shows its reason (owner to confirm) | do: reported as a state; tools that need the process refuse with a retryable reason | do: field on the session |
 | Move a session to another target | not here: non-goal | not here: non-goal | not here: non-goal |
 | Entrance an agent uses to call any operation below (the "MCP tools" column means "agent entrances": same operations, same rules) | not here: people use the UI | do: MCP tool on `local`; the bundled command on a target (section 7.1). MCP on a target: not here, it needs a registration per agent that cannot carry the per-process secret. The bundled command on `local`: later step (section 12) | not here: REST is for the UI and operators |
 | Send a message to another session, related or not | do: the existing message control, unchanged | do: the existing tool, from every target including a `restricted` one, to any session; per-sender bounds and the restricted marking apply (section 8.1 rules 4 to 6) | do: the existing route |
@@ -610,9 +638,19 @@ asked in that time is held or kept, not dropped, up to the stated bounds.
    other machine. Order: server restart and adoption first (the riskiest part; stop there if the
    adoption path is not small), then cut-and-replay, then one list with both kinds of session,
    then the diff, then the agent call, then parent and child (lines 7 and 8).
-1. **Boundary with only `local` (no behaviour change).** `ExecutionTarget` with the local
-   implementation; `ProcessRef`; start-up recovery behind `reconcile`; `Location` through git and
-   file helpers (mechanical, large; call-site count stated in the PR).
+1. **Boundary with only `local` (no behaviour change).** `local` implements everything of section
+   3: processes, commands with the folder check, watches, layout, reachability, entrance texts
+   (today's) and `recover`. Four reviewable parts: 1a processes and `ProcessRef`; 1b commands and
+   `Location` through the git, git-host and file helpers (mechanical, the large one; call-site
+   count stated in the PR); 1c folder check, layout, watches, `recover`; 1d texts through the
+   target, and the check below.
+   **Acceptance line of stage 1** (pass line 6, in a form a machine can check): outside the folder
+   that holds the target implementations and the runner, and the one start-up module that
+   constructs and wires them, no code imports a concrete target or tests a target's kind or the
+   shape of a path; a check in CI enforces the import rule. Three things may know more: start-up
+   recovery, the choice at session creation, and a function that needs a process on the server's
+   machine, which takes the local form of the process reference (each such function is listed in
+   this document with the stage that ports it).
 2. **Runner and remote targets: terminal and agent workers, worktree create and remove on the
    target.** Tables for targets and repository locations, the session's target column (DDL: owner
    gate), the picker and the unreachable state. **Not offered to users on its own**: an agent on a
@@ -636,6 +674,19 @@ asked in that time is held or kept, not dropped, up to the stated bounds.
    ("not available on this target yet"), whatever the target's classes; it never falls back to
    running on the server's machine.
 5. **Target templates and short-lived boxes; runner updates; optionally a runner for `local`.**
+
+### PoC result
+
+Run 2027-01-02 with a stand-in agent (a script with fixed behaviour) and a second container on the
+same machine as the target. **Lines 1 to 5, 7 and 8 below passed. Line 6 did not:** the PoC told
+targets apart by a path prefix and gave `local` no ports, and 31 places in 17 files outside the
+implementation asked which target they were on. By reading, most of them become one uniform call
+once `local` implements the same ports; stage 1 is where that is proven.
+
+Not exercised: a real agent; a separate machine; encryption; more than one OS user; guard 2 of
+section 7; processes left by an earlier runner boot; the activity state right after adoption (it
+started as idle until new output came); a stop of the server between its own text and the stored
+number (section 4).
 
 ### PoC pass lines
 
@@ -674,7 +725,9 @@ box from a template first, which is stage 5 material and no new risk for the pro
 
 ## 13. Open questions
 
-- Where the server durably keeps the last appended output offset per process.
+- Where the one output number per process and a pending intent (section 4) live: a worker column,
+  which is a schema change, or a side file.
+- A repository with no location on `local`: where git-host calls that belong to no session run.
 - The bundled command (section 7.1): its name (open in [agent-cli.md](agent-cli.md) too); whether
   each kind of agent needs an allow rule to run it unattended, and whether an agent's own sandbox
   lets a shell command reach the runner's loopback address (both unverified); how embedded agents
