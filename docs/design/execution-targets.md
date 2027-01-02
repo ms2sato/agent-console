@@ -135,7 +135,9 @@ of a session recorded as paused (paused while unreachable, section 9.3).
   process**, the output file's length minus the runner's offset; it changes only when the server
   adds text of its own to the file.
 - **The server's own text.** Before the server adds such text it stores the intent: position,
-  length, and the number after it. At start-up it settles every stored intent before it appends
+  length, and the number after it. From then until the settled number is stored, nothing else is
+  appended to that file: runner output that arrives meanwhile waits in order, so the bytes at the
+  position can only be the server's. At start-up it settles every stored intent before it appends
   anything for that process, then stores the settled number in place of the intent: a file that
   reaches position plus length takes the new number; a file that ends at the position keeps the
   old one; anything between is cut back to the position and keeps the old one. (Reasoned from
@@ -567,8 +569,10 @@ match it (section 5).
 | Resume, restart the agent | Refused with a retryable reason: nothing can be started. |
 | Close, remove the worktree | Refused with a retryable reason. The folder is on the target and a child must not be dropped blind; the parent pauses it and removes it when the target is back. A person can still close the record only (section 10). |
 
-When a target returns, the server delivers what it kept for that target's sessions at once; it does
-not wait for the periodic retry. Every entrance refuses close and worktree removal by default while
+When a target returns, the server delivers what it kept for that target's sessions without waiting for
+the periodic retry, to each worker that the `hello` exchange settled as running and whose session
+is not paused. It is an earlier trigger of the existing delivery, with the same checks, not a second
+path. Messages for a paused session stay kept until it is resumed. Every entrance refuses close and worktree removal by default while
 the target is unreachable; closing the record only is a person's explicit choice (section 10).
 
 The same holds the other way: a child's report to a parent whose target is unreachable is kept
