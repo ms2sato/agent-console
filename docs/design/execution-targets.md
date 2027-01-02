@@ -96,7 +96,8 @@ sends requests, the runner sends replies and events. The PoC builds one directio
 | `list` | `gap` (processId, from, to): replay buffer overflowed |
 | `replay` (processId, from offset) | `agent-call` (processId, request): section 7 |
 
-Handshake: `hello { protocolVersion, targetName, bootId }` authenticated by the target's key. The
+Handshake: `hello { protocolVersion, targetName, bootId }` authenticated by the target's key,
+answered with the server's instance id and the operations it offers (section 7). The
 server refuses a protocol version outside its supported range and refuses new sessions on a target
 whose runner is too old. The protocol has **its own version**, separate from `API_SCHEMA_VERSION`:
 the point of the design is that the server can be redeployed without restarting the runner, so
@@ -223,13 +224,19 @@ on the target. AgentConsole never copies a personal login to a target.
   restart does not lose an agent's report (section 9.5 lists what stops and what does not):
   - The runner gives every call a call id. A call that arrives while there is no connection has
     not been sent; it is sent, in arrival order per process, when the connection returns.
+  - The server's answer to `hello` carries an **instance id**, minted at every server start. The
+    runner notes, with each call it sends, the instance it sent it to.
   - A call that was sent and whose answer did not come back is asked again **with the same call
-    id**. The server records a call by (target, boot, call id) in memory **before** it runs the
-    operation, and keeps the answer there afterwards. A repeated id never runs the operation
-    again: it waits for the one still running, or gets the stored answer. On a planned stop the server
-    finishes the calls it has accepted before it closes the runner connection.
-  - If the server lost its memory in between (it crashed mid-call), the outcome cannot be known.
-    The runner then answers "outcome unknown: check before repeating". It never re-applies.
+    id, to the same instance only**. The server records a call by (target, boot, call id) in
+    memory **before** it runs the operation, and keeps the answer there longer than the longest
+    hold. A repeated id never runs the operation again: it waits for the one still running, or
+    gets the stored answer.
+  - On a planned stop the server accepts no new call, finishes and answers those it accepted, and
+    then says on the connection that it is done. A call the runner sent that has no answer by then
+    was not accepted; it counts as not sent and goes to the next instance.
+  - If the instance changed without that word (it crashed mid-call), the outcome cannot be known.
+    The runner does not send the call to the new instance; it answers "outcome unknown: check
+    before repeating".
   - The hold is bounded in time (a setting, shorter than the agent's own tool-call time limit;
     that limit is unverified) and in number per process. Past either bound the answer depends on
     what the runner knows: a call it never sent fails with a retryable "server unavailable", as a
