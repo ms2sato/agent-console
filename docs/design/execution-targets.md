@@ -651,6 +651,8 @@ asked in that time is held or kept, not dropped, up to the stated bounds.
    recovery, the choice at session creation, and a function that needs a process on the server's
    machine, which takes the local form of the process reference (each such function is listed in
    this document with the stage that ports it).
+   Known so far, both ported in stage 4: finding the agent's current conversation, and the wait for
+   the agent's folder-trust question.
 2. **Runner and remote targets: terminal and agent workers, worktree create and remove on the
    target.** Tables for targets and repository locations, the session's target column (DDL: owner
    gate), the picker and the unreachable state. **Not offered to users on its own**: an agent on a
