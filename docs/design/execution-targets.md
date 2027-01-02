@@ -83,7 +83,8 @@ The protocol is independent of who opens the connection. **The direction is a se
 target**: `runner-dials` (the target needs no listening port) or `server-dials` (for a target that
 cannot reach the server but that the server can reach). Either way there is one long-lived
 connection, encrypted unless loopback, and **both ends prove who they are** before any other
-message (section 7). After the handshake the roles are the same in both directions: the server
+message (section 7). The connection must deliver messages in the order they were written, in
+each direction; the rules below and in section 7 rely on it. After the handshake the roles are the same in both directions: the server
 sends requests, the runner sends replies and events. The PoC builds one direction.
 
 | Server -> runner | Runner -> server |
@@ -232,7 +233,7 @@ on the target. AgentConsole never copies a personal login to a target.
     hold. A repeated id never runs the operation again: it waits for the one still running, or
     gets the stored answer.
   - On a planned stop the server accepts no new call, finishes and answers those it accepted, and
-    then says on the connection that it is done. A call the runner sent that has no answer by then
+    then, after the last of those answers, says on the same connection that it is done. A call the runner sent that has no answer by then
     was not accepted; it counts as not sent and goes to the next instance.
   - If the instance changed without that word (it crashed mid-call), the outcome cannot be known.
     The runner does not send the call to the new instance; it answers "outcome unknown: check
