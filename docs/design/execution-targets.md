@@ -185,8 +185,9 @@ healthy session. The protection is structural, not an `if` at each site:
    for an idle agent (message notices, timer and wakeup texts) stays queued while it is `unknown`; a
    person's own typing does not depend on it. The redraw is asked again at intervals while the state
    is `unknown`. A message sent meanwhile is answered as kept, not delivered, and the session's
-   status shows `unknown`, so a parent or a person can see why it waits; any output, or a person
-   typing, ends it. No text is typed on a guess. No command is typed again. A process found mid-start (sentinel not yet seen) is stopped
+   status shows `unknown`, so a parent or a person can see why it waits. A person's typing does not
+   end `unknown` by itself and releases nothing; the output it causes does, by giving a state to read.
+   No text is typed on a guess. No command is typed again. A process found mid-start (sentinel not yet seen) is stopped
    and started normally.
 
 The same mechanism could later serve `local` through a runner on the server's own machine, so
