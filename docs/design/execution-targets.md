@@ -82,7 +82,8 @@ What rides on which port:
 | File and branch watching | `watches` | PoC (diff only) |
 | `run_process` (interactive processes) | `processes` (pipe) | later |
 | Embedded agent subprocess | `processes` (pipe) | later; its memory layer, settings files and sandbox wrap are host-coupled and not yet surveyed (unverified) |
-| Message bodies, attachments (today: a server file path is handed over) | `commands` (content over stdin) | later |
+| Message bodies (today: a server file path is handed over) | none on a target: read through the bundled command (section 7.1) | stage 3 |
+| Attachments (today: a server file path is handed over) | `commands` (content over stdin) | later |
 
 ## 4. The runner protocol
 
@@ -551,7 +552,7 @@ the child's folder or processes go to the child's target.
 | 5 | Worktree and branch are created at the repository's location on the child's target (section 6); the repository's template files are written into it through `commands`; the repository's set-up command runs there | child's target | `commands` |
 | 6 | Session and worker records are written, with the parent link and the target | server | none |
 | 7 | The agent starts in the worktree; the server types the start command as it does today | child's target | `processes` (pty) |
-| 8 | The initial prompt, with the report-back instruction naming the parent, is delivered | child's target | `processes` input; a long body as in step 9 |
+| 8 | The initial prompt, with the report-back instruction naming the parent, is delivered | child's target | `processes` input; a long body as a prompt file written through `commands`, where the agent may read it without being asked (the agent has not learned the command yet; not exercised) |
 | 9 | Parent to child message: the server stores the body (its copy is the record), and types the notice that names the message; the agent reads the body through the command (section 7.1) | server, then child's target | `processes` input |
 | 10 | Child to parent report: the child's agent calls the message tool; the server stores the body and delivers it to the parent as in step 9 (for a local parent: today's path) | server, then the parent's target | on the **parent's** target: `processes` input |
 | 11 | Status | server, from its records and the activity state it derives from output | none |
@@ -719,7 +720,7 @@ asked in that time is held or kept, not dropped, up to the stated bounds.
    gate), the picker and the unreachable state. **Not offered to users on its own**: an agent on a
    target cannot yet call any tool, so a child there could not report. Registering a non-local
    target is refused until stage 3 is in the same release.
-3. **Agent calls through the runner; message bodies and notices by content; the whole parent and
+3. **Agent calls through the runner; message bodies read through the command, notices rendered by the target; the whole parent and
    child flow of section 9.** The tool classes (section 8.1), the held calls and the three guards
    of section 7 land here, before any restricted target. Stages 2 and 3 are reviewed separately
    and released together; this is the first release in which a non-local target can be used.
