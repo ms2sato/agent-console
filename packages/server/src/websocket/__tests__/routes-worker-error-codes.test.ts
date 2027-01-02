@@ -31,9 +31,10 @@ import { serverConfig } from '../../lib/server-config.js';
 import { SharedAccountRegistry } from '../../services/shared-account-registry.js';
 import { triggerRefresh, isWatching } from '../../services/git-diff-service.js';
 import { asWSContext, asUpgradeWebSocket, createIdlePrepareState } from './ws-test-helpers.js';
-import { SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
+import { ServerStoppingError, SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
 import { asAppContext } from '../../__tests__/test-utils.js';
 import type { AppContext } from '../../app-context.js';
+import { rootLogger } from '../../lib/logger.js';
 import { SqliteUserRepository } from '../../repositories/sqlite-user-repository.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
 import { CROSS_SITE_REFUSED_ERROR } from '../../middleware/same-origin-guard.js';
@@ -314,7 +315,7 @@ describe('Worker WebSocket connection error codes', () => {
     });
     const diffWorker = session.workers.find((w) => w.type === 'git-diff');
     expect(diffWorker).toBeDefined();
-    const pause = sessionManager.pauseSession(session.id);
+    const pause = sessionManager.pauseSession(session.id, 'user');
     for (let i = 0; i < 400 && held.mock.calls.length === 0; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -358,7 +359,7 @@ describe('Worker WebSocket connection error codes', () => {
     });
     const viewer = await sessionManager.createWorker(session.id, { type: 'file-viewer' });
     expect(viewer).not.toBeNull();
-    const pause = sessionManager.pauseSession(session.id);
+    const pause = sessionManager.pauseSession(session.id, 'user');
     for (let i = 0; i < 400 && held.mock.calls.length === 0; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -537,7 +538,7 @@ describe('Worker WebSocket connection error codes', () => {
       agentId: 'claude-code',
     });
     const agentWorker = session.workers.find((w) => w.type === 'agent')!;
-    const pause = sessionManager.pauseSession(session.id);
+    const pause = sessionManager.pauseSession(session.id, 'user');
     for (let i = 0; i < 400 && held.mock.calls.length === 0; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -593,7 +594,7 @@ describe('Worker WebSocket connection error codes', () => {
     const activate = spyOn(sessionManager, 'activateEmbeddedAgentWorker');
     const restore = spyOn(sessionManager, 'restoreWorker');
 
-    const pause = sessionManager.pauseSession(session.id);
+    const pause = sessionManager.pauseSession(session.id, 'user');
     for (let i = 0; i < 400 && held.mock.calls.length === 0; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -912,6 +913,44 @@ describe('Worker WebSocket connection error codes', () => {
     expect(JSON.parse(ws.sentMessages[0])).toEqual({ type: 'error', message: 'Session is pausing', code: 'SESSION_PAUSED' });
     expect(ws.closeCalls).toEqual([{ code: 1000, reason: 'Session is pausing' }]);
     expect(isRegistered(session.id, agentWorker.id, ws)).toBe(false);
+  });
+
+  it('a PTY restore refused because the server is shutting down closes for a reconnect, with no exit and no error line', async () => {
+    const session = await createWorktreeSession();
+    const agentWorker = session.workers.find((w) => w.type === 'agent')!;
+    spyOn(sessionManager, 'restoreWorker').mockRejectedValue(new ServerStoppingError());
+    const errorSpy = spyOn(rootLogger, 'error');
+    try {
+      const { ws } = openWorkerSocket(session.id, agentWorker.id);
+      await untilClosed(ws);
+
+      expect(ws.sentMessages).toEqual([]);
+      expect(ws.closeCalls).toEqual([{ code: 1011, reason: 'Server is shutting down' }]);
+      expect(isRegistered(session.id, agentWorker.id, ws)).toBe(false);
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('an embedded-agent activation refused because the server is shutting down closes for a reconnect, with no error frame', async () => {
+    const definition = await embeddedAgentManager.createEmbeddedAgent(
+      { engine: 'openai-api', name: 'Local model', provider: { baseUrl: 'http://localhost:11434/v1', model: 'qwen3:32b' } },
+      'test-user-id',
+    );
+    const session = await createWorktreeSession();
+    const embeddedWorker = await sessionManager.createWorker(session.id, {
+      type: 'embedded-agent',
+      embeddedAgentId: definition.id,
+    });
+    spyOn(sessionManager, 'activateEmbeddedAgentWorker').mockRejectedValue(new ServerStoppingError());
+
+    const { ws } = openWorkerSocket(session.id, embeddedWorker!.id);
+    await untilClosed(ws);
+
+    expect(ws.sentMessages).toEqual([]);
+    expect(ws.closeCalls).toEqual([{ code: 1011, reason: 'Server is shutting down' }]);
+    expect(isRegistered(session.id, embeddedWorker!.id, ws)).toBe(false);
   });
 
   it('an embedded-agent activation rejected with SessionPausingError closes the socket with SESSION_PAUSED and unregisters it', async () => {

@@ -4,9 +4,19 @@
  * `POST /webhooks/github` (real Hono route) -> enqueue -> async job queue ->
  * `createInboundEventJobHandler` -> `resolveTargets` -> handlers.
  *
- * FREE AND DETERMINISTIC -- no `claude` CLI, no provider key, no LLM turn
- * anywhere in this path. The exception here is cost, not gate placement,
- * same convention as `check-restore-failure-declaration.ts`'s header.
+ * NOTHING IS BILLED. The PTY agent workers run the real `claude` CLI against a
+ * stand-in for the Anthropic API on loopback (`stub-anthropic-api.ts`), and the
+ * notices typed into them are turns that stub answers. See "ISOLATION" below.
+ *
+ * ============================================================================
+ * ISOLATION
+ * ============================================================================
+ *
+ * The CLI and the server get an environment built from an allowlist, a scratch
+ * `HOME` and a `CLAUDE_CONFIG_DIR` seeded from a minimal base, so no person's
+ * file is read and no credential variable is passed on. Before any server
+ * starts, the run exits 2 if a credential is reachable or if `claude -p` does
+ * not reach the stub. Host-wide managed settings still apply to the CLI.
  *
  * ============================================================================
  * WHY A REAL CHILD PROCESS, NOT AN IN-PROCESS `import()`
@@ -194,6 +204,9 @@
  *     file. The ONLY substitution is the provider behind the definition's
  *     `baseUrl` -- upstream of and outside the delivery chain under test.
  *
+ * Needs `git` and a `claude` binary on `PATH`. The scratch folder is kept, and
+ * its path printed, when the run does not pass.
+ *
  * Usage:
  *   NODE_ENV=development bun scripts/smoke/check-webhook-issue-label-routing.ts
  *   (NODE_ENV must be set explicitly; the smoke refuses to guess.)
@@ -205,10 +218,12 @@
  *      commands failed, etc.)
  */
 import { createHmac } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createScratchGitRepo, type ScratchGitRepo } from '../../packages/server/src/__tests__/utils/scratch-git.js';
+import { assertNoClaudeAuth, seedIsolatedClaudeConfig } from './isolated-claude-config.js';
+import { startStubAnthropicApi, STUB_REPLY, type StubAnthropicApi } from './stub-anthropic-api.js';
 
 const REPO_ROOT = new URL('../..', import.meta.url).pathname;
 
@@ -272,6 +287,49 @@ async function waitFor(cond: () => boolean | Promise<boolean>, timeoutMs: number
 
 function signWebhookPayload(payload: string, secret: string): string {
   return `sha256=${createHmac('sha256', secret).update(payload).digest('hex')}`;
+}
+
+/**
+ * Terminal output without escape sequences and whitespace: the CLI places words
+ * with cursor moves and wraps the line.
+ */
+function squash(output: string): string {
+  return output
+    .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b./g, '')
+    .replace(/\s/g, '');
+}
+
+/** Each notice in a terminal output delta, from its tag to the next one. */
+function notices(delta: string): string[] {
+  return squash(delta).split('[inbound:').slice(1);
+}
+
+/**
+ * A scenario looks for its own notice, never for a tag alone: an older notice can
+ * still be waiting, and the CLI writes earlier ones again when it redraws.
+ *
+ * Every absence check below uses one of these two, and the same run shows that
+ * the matcher can find that scenario's notice, on the session that must get it.
+ * Measured for the paused session in scenario 4b: with the pause left out, its
+ * "got NO PTY write" assertion fails.
+ */
+function hasIssueNotice(delta: string, issueNumber: number): boolean {
+  return notices(delta).some(
+    (n) => n.startsWith('issue:labeled]') && n.includes(`summary='Issue#${issueNumber}labeled`),
+  );
+}
+
+/** The CI scenarios share one summary; the branch tells them apart. */
+function hasCiNotice(delta: string, branch: string): boolean {
+  return notices(delta).some((n) => n.startsWith('ci:completed]') && n.includes(`branch=${branch}url=`));
+}
+
+/** Where each tag sits in a delta, for a failed absence check. */
+function describeNotices(delta: string): string {
+  const found = notices(delta).map((n) => `[inbound:${n.slice(0, 220)}`);
+  return `raw '[inbound:' at ${delta.indexOf('[inbound:')} of ${delta.length}; ${found.length} notice(s): ${JSON.stringify(found)}`;
 }
 
 async function postWebhook(baseUrl: string, githubEvent: string, bodyObj: unknown, secret: string): Promise<Response> {
@@ -422,6 +480,8 @@ async function main(): Promise<void> {
   let stubServer: ReturnType<typeof Bun.serve> | undefined;
   let sessionEId: string | undefined;
   let printStubStateOnFailure: (() => void) | undefined;
+  let anthropicStub: StubAnthropicApi | undefined;
+  let completed = false;
 
   try {
     // -----------------------------------------------------------------
@@ -439,53 +499,15 @@ async function main(): Promise<void> {
     await git(['worktree', 'add', worktreeTDir, '-b', 'smoke-branch-t'], repoDir);
 
     // -----------------------------------------------------------------
-    // Real interactive `claude` CLI trust-dialog bypass.
-    //
-    // A brand-new working directory the real `claude` CLI has never seen
-    // triggers its "Do you trust the files in this folder?" TUI prompt at
-    // startup, which blocks indefinitely with no automatic resolution --
-    // this is a real, load-bearing property of the shipping interactive
-    // terminal-agent path (unlike `claude-sdk` embedded-agent workers,
-    // which use the SDK's `permissionMode` and never show this prompt; no
-    // other smoke in this repo hits it). Bypassed the same way an operator
-    // would pre-trust a directory: seed an ISOLATED `CLAUDE_CONFIG_DIR`
-    // (never the real OS user's own `~/.claude.json`, so this smoke has no
-    // persistent side effect on the host) with a `projects` entry per
-    // worktree path, `hasTrustDialogAccepted: true`.
-    //
-    // The isolated config is a COPY of the real user's `~/.claude.json`,
-    // not a from-scratch file -- a from-scratch file lacks
-    // `hasCompletedOnboarding` and the theme/model preferences, so the CLI
-    // instead runs its full first-run onboarding wizard (theme picker,
-    // etc.), which is an equally-blocking prompt this smoke would then
-    // need to bypass too. Copying the already-onboarded, already
-    // authenticated real config and only ADDING the new project entries
-    // sidesteps both prompts in one step. (Credentials themselves are
-    // unaffected either way -- `CLAUDE_CONFIG_DIR` does not relocate
-    // `claude login`'s credential store, confirmed empirically.)
+    // An isolated `CLAUDE_CONFIG_DIR` with the scratch folders pre-trusted:
+    // a folder the CLI has never seen stops at "Do you trust the files in
+    // this folder?". The minimal base also marks onboarding done.
     // -----------------------------------------------------------------
     console.log('==> seeding an isolated CLAUDE_CONFIG_DIR with pre-trusted worktree paths');
     const claudeConfigDir = path.join(scratchRoot, 'claude-config');
     const claudeConfigPath = path.join(claudeConfigDir, '.claude.json');
-    mkdirSync(claudeConfigDir, { recursive: true, mode: 0o700 });
-    const realClaudeConfigPath = path.join(os.homedir(), '.claude.json');
-    let baseClaudeConfig: Record<string, unknown> = {};
-    try {
-      baseClaudeConfig = JSON.parse(readFileSync(realClaudeConfigPath, 'utf-8')) as Record<string, unknown>;
-    } catch {
-      // No real ~/.claude.json (e.g. `claude` never run as this OS user) --
-      // proceed with an empty base; the trust-dialog bypass below still
-      // applies, though onboarding may then also appear.
-    }
-    let isolatedClaudeConfig: Record<string, unknown> = {
-      ...baseClaudeConfig,
-      projects: {
-        ...(baseClaudeConfig.projects as Record<string, unknown> | undefined),
-        [worktreeDDir]: { hasTrustDialogAccepted: true },
-        [worktreeD2Dir]: { hasTrustDialogAccepted: true },
-        [worktreeTDir]: { hasTrustDialogAccepted: true },
-      },
-    };
+    // The repository root too: the CLI can ask about the repository of a worktree it was opened in.
+    seedIsolatedClaudeConfig(claudeConfigDir, [repoDir, worktreeDDir, worktreeD2Dir, worktreeTDir], { base: 'minimal' });
 
     /**
      * Merge one more pre-trusted project path into the in-memory config and
@@ -499,18 +521,10 @@ async function main(): Promise<void> {
      * restart is needed.
      */
     function addTrustedProject(projectPath: string): void {
-      isolatedClaudeConfig = {
-        ...isolatedClaudeConfig,
-        projects: {
-          ...(isolatedClaudeConfig.projects as Record<string, unknown> | undefined),
-          [projectPath]: { hasTrustDialogAccepted: true },
-        },
-      };
-      writeFileSync(claudeConfigPath, JSON.stringify(isolatedClaudeConfig), { mode: 0o600 });
+      const config = JSON.parse(readFileSync(claudeConfigPath, 'utf-8')) as { projects?: Record<string, unknown> };
+      config.projects = { ...config.projects, [projectPath]: { hasTrustDialogAccepted: true } };
+      writeFileSync(claudeConfigPath, JSON.stringify(config), { mode: 0o600 });
     }
-
-    // Initial write covering D, D2 and T.
-    writeFileSync(claudeConfigPath, JSON.stringify(isolatedClaudeConfig), { mode: 0o600 });
 
     // -----------------------------------------------------------------
     // Server bring-up: real child process (see header comment for why).
@@ -518,17 +532,81 @@ async function main(): Promise<void> {
     console.log(`==> disposable AGENT_CONSOLE_HOME: ${disposableHome}`);
     console.log(`==> disposable server target: ${baseUrl}`);
 
+    const claudePath = Bun.which('claude');
+    if (!claudePath) bail('no `claude` on PATH');
+    const claudeBinary = realpathSync(claudePath);
+    const userHome = path.join(scratchRoot, 'user-home');
+    const binDir = path.join(scratchRoot, 'bin');
+    mkdirSync(userHome, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    symlinkSync(claudeBinary, path.join(binDir, 'claude'));
+
+    const quiet = { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1' };
+    /** Everything the CLI and the server inherit: nothing of this process's environment beyond these. */
+    const cleanEnv = {
+      PATH: `${binDir}:${process.env.PATH}`,
+      HOME: userHome,
+      // Not the caller's shell: zsh and fish do not read the `.profile` written below.
+      SHELL: '/bin/bash',
+      USER: os.userInfo().username,
+      LOGNAME: os.userInfo().username,
+      LANG: 'C.UTF-8',
+      TERM: 'xterm-256color',
+      NODE_ENV: process.env.NODE_ENV,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_SSH_COMMAND: 'false',
+      GIT_TERMINAL_PROMPT: '0',
+      CLAUDE_CONFIG_DIR: claudeConfigDir,
+      ...quiet,
+    };
+    assertNoClaudeAuth(claudeConfigDir, cleanEnv);
+
+    anthropicStub = startStubAnthropicApi();
+    const stubKey = 'sk-ant-stub-not-a-key';
+    const stubEnv = { ANTHROPIC_BASE_URL: anthropicStub.baseUrl, ANTHROPIC_API_KEY: stubKey };
+    // Approve the made-up key, so the CLI does not ask about it. After the
+    // credential check, which takes any "ApiKey" field for a credential.
+    const seeded = JSON.parse(readFileSync(claudeConfigPath, 'utf-8')) as Record<string, unknown>;
+    seeded.customApiKeyResponses = { approved: [stubKey.slice(-20)], rejected: [] };
+    writeFileSync(claudeConfigPath, JSON.stringify(seeded), { mode: 0o600 });
+    // `CLAUDE_CODE_*` is removed from a PTY's environment, so the login shell sets it.
+    writeFileSync(
+      path.join(userHome, '.profile'),
+      [`export PATH='${binDir}':"$PATH"`, ...Object.entries({ ...quiet, ...stubEnv }).map(([k, v]) => `export ${k}='${v}'`), ''].join('\n'),
+    );
+
+    console.log('==> preflight: `claude -p` must reach the stub before any server starts');
+    const preflight = Bun.spawn({
+      cmd: [claudeBinary, '-p', 'preflight-ping'],
+      cwd: worktreeDDir,
+      env: { ...cleanEnv, ...stubEnv },
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const preflightTimer = setTimeout(() => preflight.kill(), 90_000);
+    const [preflightOut, preflightErr, preflightCode] = await Promise.all([
+      new Response(preflight.stdout).text(),
+      new Response(preflight.stderr).text(),
+      preflight.exited,
+    ]);
+    clearTimeout(preflightTimer);
+    const reached = anthropicStub.requests.some((r) => r.path.endsWith('/v1/messages'));
+    if (preflightCode !== 0 || !reached || !preflightOut.includes(STUB_REPLY)) {
+      bail(`the CLI did not use the stub (exit=${preflightCode}, reached=${reached}): ${(preflightOut + preflightErr).slice(0, 500)}`);
+    }
+
     proc = Bun.spawn({
       cmd: ['bun', 'packages/server/src/index.ts'],
       cwd: REPO_ROOT,
       env: {
-        ...process.env,
+        ...cleanEnv,
+        ...stubEnv,
         AGENT_CONSOLE_HOME: disposableHome,
         AUTH_MODE: 'none',
         PORT: String(port),
         HOST: '127.0.0.1',
         GITHUB_WEBHOOK_SECRET: webhookSecret,
-        CLAUDE_CONFIG_DIR: claudeConfigDir,
       },
       stdout: 'pipe',
       stderr: 'pipe',
@@ -680,10 +758,10 @@ async function main(): Promise<void> {
     // helpers the server uses, rather than re-deriving the org/repo slug
     // ourselves -- this can never drift from what the server actually wrote.
     // -----------------------------------------------------------------
-    const { Database: BunDatabase } = await import('bun:sqlite');
+    const { openSmokeDatabase } = await import('./smoke-database.js');
 
     async function resolveWorkerOutputPath(sessionId: string, workerId: string): Promise<string> {
-      const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+      const sqliteHandle = openSmokeDatabase(dbPath);
       try {
         const row = sqliteHandle
           .query('SELECT data_scope, data_scope_slug FROM sessions WHERE id = ?')
@@ -728,7 +806,7 @@ async function main(): Promise<void> {
     await Bun.sleep(8_000);
 
     async function countNotificationRows(eventType: string, sessionIds: string[]): Promise<Record<string, number>> {
-      const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+      const sqliteHandle = openSmokeDatabase(dbPath);
       try {
         const counts: Record<string, number> = {};
         for (const sessionId of sessionIds) {
@@ -752,7 +830,7 @@ async function main(): Promise<void> {
      * captured before the POST.
      */
     function countDeferredRows(sessionId: string, workerId: string, kind: string): number {
-      const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+      const sqliteHandle = openSmokeDatabase(dbPath);
       try {
         const row = sqliteHandle
           .query('SELECT COUNT(*) as c FROM deferred_worker_notifications WHERE session_id = ? AND worker_id = ? AND kind = ?')
@@ -875,21 +953,21 @@ async function main(): Promise<void> {
     // environment.
     const scenario3TagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD);
-      return content.slice(beforeD3.length).includes('[inbound:issue:labeled]');
+      return hasIssueNotice(content.slice(beforeD3.length), 1003);
     }, 45_000, "D's output file to contain [inbound:issue:labeled]");
     expect(scenario3TagFound, 'SCENARIO 3: D received the [inbound:issue:labeled] PTY notification', readOutputFileSafe(outputPathD).slice(beforeD3.length).slice(-500));
 
     const scenario3D2TagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD2);
-      return content.slice(beforeD23.length).includes('[inbound:issue:labeled]');
+      return hasIssueNotice(content.slice(beforeD23.length), 1003);
     }, 45_000, "D2's output file to contain [inbound:issue:labeled]");
     expect(scenario3D2TagFound, 'SCENARIO 3: D2 (second designated session) ALSO received the [inbound:issue:labeled] PTY notification', readOutputFileSafe(outputPathD2).slice(beforeD23.length).slice(-500));
 
     const afterT3 = readOutputFileSafe(outputPathT);
     expect(
-      !afterT3.slice(beforeT3.length).includes('[inbound:issue:labeled]'),
+      !hasIssueNotice(afterT3.slice(beforeT3.length), 1003),
       'SCENARIO 3: T did NOT receive the [inbound:issue:labeled] PTY notification',
-      afterT3.slice(beforeT3.length).slice(-500),
+      describeNotices(afterT3.slice(beforeT3.length)),
     );
     const afterScenario3DelegateNotif = await countNotificationRows('issue:labeled', [delegateSession.id]);
     expect(
@@ -927,21 +1005,21 @@ async function main(): Promise<void> {
 
     const scenario4TagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD);
-      return content.slice(beforeD4.length).includes('[inbound:issue:labeled]');
+      return hasIssueNotice(content.slice(beforeD4.length), 1004);
     }, 45_000, "D's output file to contain [inbound:issue:labeled] (scenario 4)");
     expect(scenario4TagFound, 'SCENARIO 4: D received the [inbound:issue:labeled] PTY notification', readOutputFileSafe(outputPathD).slice(beforeD4.length).slice(-500));
 
     const scenario4D2TagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD2);
-      return content.slice(beforeD24.length).includes('[inbound:issue:labeled]');
+      return hasIssueNotice(content.slice(beforeD24.length), 1004);
     }, 45_000, "D2's output file to contain [inbound:issue:labeled] (scenario 4)");
     expect(scenario4D2TagFound, 'SCENARIO 4: D2 (second designated session) ALSO received the [inbound:issue:labeled] PTY notification', readOutputFileSafe(outputPathD2).slice(beforeD24.length).slice(-500));
 
     const afterT4 = readOutputFileSafe(outputPathT);
     expect(
-      !afterT4.slice(beforeT4.length).includes('[inbound:issue:labeled]'),
+      !hasIssueNotice(afterT4.slice(beforeT4.length), 1004),
       'SCENARIO 4: T did NOT receive the [inbound:issue:labeled] PTY notification',
-      afterT4.slice(beforeT4.length).slice(-500),
+      describeNotices(afterT4.slice(beforeT4.length)),
     );
 
     // ===================================================================
@@ -982,7 +1060,7 @@ async function main(): Promise<void> {
 
     const scenario4bTagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD);
-      return content.slice(beforeD4b.length).includes('[inbound:issue:labeled]');
+      return hasIssueNotice(content.slice(beforeD4b.length), 1005);
     }, 45_000, "D's output file to contain [inbound:issue:labeled] (scenario 4b)");
     expect(scenario4bTagFound, 'SCENARIO 4b: D (the live designated session) received the [inbound:issue:labeled] PTY notification', readOutputFileSafe(outputPathD).slice(beforeD4b.length).slice(-500));
 
@@ -1001,9 +1079,9 @@ async function main(): Promise<void> {
     );
     const afterD24b = readOutputFileSafe(outputPathD2);
     expect(
-      !afterD24b.slice(beforeD24b.length).includes('[inbound:'),
-      'SCENARIO 4b: the paused D2 got NO PTY write of the notification (no [inbound:...] text appended to its worker output file; deferred, not delivered)',
-      afterD24b.slice(beforeD24b.length).slice(-500),
+      !hasIssueNotice(afterD24b.slice(beforeD24b.length), 1005),
+      'SCENARIO 4b: the paused D2 got NO PTY write of the notification (no issue:labeled notice for this issue appended to its worker output file; deferred, not delivered)',
+      describeNotices(afterD24b.slice(beforeD24b.length)),
     );
     // Not a byte-equality check: a paused session has no PTY or TUI (pause kills
     // every PTY), but the output file is written by a late flush. bufferOutput
@@ -1011,12 +1089,13 @@ async function main(): Promise<void> {
     // and killWorker does not flush before it returns, so the TUI's exit-time output
     // (the window-title reset it prints on SIGTERM) lands after the byte-length
     // baseline. That failed a strict "unchanged" assertion on a real run. The
-    // notification's own tag is the signal.
+    // exit-time output can also repaint an earlier notice, so the signal is this
+    // scenario's own notice (its issue number), not any `[inbound:` tag.
     const afterT4b = readOutputFileSafe(outputPathT);
     expect(
-      !afterT4b.slice(beforeT4b.length).includes('[inbound:issue:labeled]'),
+      !hasIssueNotice(afterT4b.slice(beforeT4b.length), 1005),
       'SCENARIO 4b: T did NOT receive the [inbound:issue:labeled] PTY notification',
-      afterT4b.slice(beforeT4b.length).slice(-500),
+      describeNotices(afterT4b.slice(beforeT4b.length)),
     );
     // Exact wording confirmed by reading resolve-targets.ts's
     // resolveIssueLabeledTargets paused-selection log call directly.
@@ -1251,7 +1330,7 @@ async function main(): Promise<void> {
 
     const scenario4cDTagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD);
-      return content.slice(beforeD4c.length).includes('[inbound:issue:labeled]');
+      return hasIssueNotice(content.slice(beforeD4c.length), 1006);
     }, 45_000, "D's output file to contain [inbound:issue:labeled] (scenario 4c)");
     expect(scenario4cDTagFound, 'SCENARIO 4c: D (PTY designated session) received the [inbound:issue:labeled] PTY notification', readOutputFileSafe(outputPathD).slice(beforeD4c.length).slice(-500));
 
@@ -1291,9 +1370,9 @@ async function main(): Promise<void> {
     );
     const afterT4c = readOutputFileSafe(outputPathT);
     expect(
-      !afterT4c.slice(beforeT4c.length).includes('[inbound:issue:labeled]'),
+      !hasIssueNotice(afterT4c.slice(beforeT4c.length), 1006),
       'SCENARIO 4c: T did NOT receive the [inbound:issue:labeled] PTY notification',
-      afterT4c.slice(beforeT4c.length).slice(-500),
+      describeNotices(afterT4c.slice(beforeT4c.length)),
     );
     // Positive control for the absence assertion below: the SAME
     // `resolveIssueLabeledTargets` pass selects the still-paused D2 as a
@@ -1357,21 +1436,21 @@ async function main(): Promise<void> {
 
     const scenario5TagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD);
-      return content.slice(beforeD5.length).includes('[inbound:ci:completed]');
+      return hasCiNotice(content.slice(beforeD5.length), 'main');
     }, 45_000, "D's output file to contain [inbound:ci:completed] (scenario 5)");
     expect(scenario5TagFound, 'SCENARIO 5: D received the [inbound:ci:completed] PTY notification (fallback)', readOutputFileSafe(outputPathD).slice(beforeD5.length).slice(-500));
 
     const afterT5 = readOutputFileSafe(outputPathT);
     expect(
-      !afterT5.slice(beforeT5.length).includes('[inbound:ci:completed]'),
+      !hasCiNotice(afterT5.slice(beforeT5.length), 'main'),
       'SCENARIO 5: T did NOT receive the [inbound:ci:completed] PTY notification',
-      afterT5.slice(beforeT5.length).slice(-500),
+      describeNotices(afterT5.slice(beforeT5.length)),
     );
     const afterD25 = readOutputFileSafe(outputPathD2);
     expect(
-      !afterD25.slice(beforeD25.length).includes('[inbound:'),
-      'SCENARIO 5: the paused-but-still-designated D2 got NO PTY write of the fallback (no [inbound:...] text appended to its output file)',
-      afterD25.slice(beforeD25.length).slice(-500),
+      !hasCiNotice(afterD25.slice(beforeD25.length), 'main'),
+      'SCENARIO 5: the paused-but-still-designated D2 got NO PTY write of the fallback (no notice of this event appended to its output file)',
+      describeNotices(afterD25.slice(beforeD25.length)),
     );
     const scenario5DeferredLanded = await waitFor(
       () => countDeferredRows(sessionD2.id, agentWorkerD2.id, 'inbound-event') > deferredD2Before5,
@@ -1519,7 +1598,7 @@ async function main(): Promise<void> {
 
     const scenario6OTagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathO);
-      return content.slice(beforeO6.length).includes('[inbound:ci:completed]');
+      return hasCiNotice(content.slice(beforeO6.length), 'smoke-branch-o');
     }, 45_000, "O's output file to contain [inbound:ci:completed] (scenario 6, direct match)");
     expect(scenario6OTagFound, 'SCENARIO 6: O received the [inbound:ci:completed] PTY notification (direct match)', readOutputFileSafe(outputPathO).slice(beforeO6.length).slice(-500));
 
@@ -1542,16 +1621,16 @@ async function main(): Promise<void> {
     await Bun.sleep(3_000);
     const afterD6 = readOutputFileSafe(outputPathD);
     expect(
-      !afterD6.slice(beforeD6.length).includes('[inbound:ci:completed]'),
+      !hasCiNotice(afterD6.slice(beforeD6.length), 'smoke-branch-o'),
       "SCENARIO 6: D did NOT receive the fallback (O's parent P is paused, a deferred target, so no designated-session fallback fires)",
-      afterD6.slice(beforeD6.length).slice(-500),
+      describeNotices(afterD6.slice(beforeD6.length)),
     );
 
     const afterT6 = readOutputFileSafe(outputPathT);
     expect(
-      !afterT6.slice(beforeT6.length).includes('[inbound:ci:completed]'),
+      !hasCiNotice(afterT6.slice(beforeT6.length), 'smoke-branch-o'),
       'SCENARIO 6: T did NOT receive the [inbound:ci:completed] PTY notification',
-      afterT6.slice(beforeT6.length).slice(-500),
+      describeNotices(afterT6.slice(beforeT6.length)),
     );
 
     // ===================================================================
@@ -1633,21 +1712,21 @@ async function main(): Promise<void> {
 
     const scenario7QTagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathQ);
-      return content.slice(beforeQ7.length).includes('[inbound:ci:completed]');
+      return hasCiNotice(content.slice(beforeQ7.length), 'smoke-branch-q');
     }, 45_000, "Q's output file to contain [inbound:ci:completed] (scenario 7, direct match)");
     expect(scenario7QTagFound, 'SCENARIO 7: Q received the [inbound:ci:completed] PTY notification (direct match)', readOutputFileSafe(outputPathQ).slice(beforeQ7.length).slice(-500));
 
     const scenario7DTagFound = await waitFor(() => {
       const content = readOutputFileSafe(outputPathD);
-      return content.slice(beforeD7.length).includes('[inbound:ci:completed]');
+      return hasCiNotice(content.slice(beforeD7.length), 'smoke-branch-q');
     }, 45_000, "D's output file to contain [inbound:ci:completed] (scenario 7, deleted-parent fallback)");
     expect(scenario7DTagFound, 'SCENARIO 7: D received the [inbound:ci:completed] PTY notification (fallback, Q\'s parent R no longer exists)', readOutputFileSafe(outputPathD).slice(beforeD7.length).slice(-500));
 
     const afterT7 = readOutputFileSafe(outputPathT);
     expect(
-      !afterT7.slice(beforeT7.length).includes('[inbound:ci:completed]'),
+      !hasCiNotice(afterT7.slice(beforeT7.length), 'smoke-branch-q'),
       'SCENARIO 7: T did NOT receive the [inbound:ci:completed] PTY notification',
-      afterT7.slice(beforeT7.length).slice(-500),
+      describeNotices(afterT7.slice(beforeT7.length)),
     );
 
     // The actual point of scenario 7: prove the job that processed this
@@ -1672,7 +1751,7 @@ async function main(): Promise<void> {
     // query more precisely (e.g. embed a per-scenario marker in the webhook
     // payload and match on it, or record the job id from the enqueue
     // response instead of inferring "most recent").
-    const jobsHandle = new BunDatabase(dbPath, { readonly: true });
+    const jobsHandle = openSmokeDatabase(dbPath);
     let scenario7Job: { status: string; attempts: number } | undefined;
     try {
       scenario7Job = jobsHandle
@@ -1684,6 +1763,7 @@ async function main(): Promise<void> {
     expect(scenario7Job !== undefined, 'SCENARIO 7: an inbound-event:process job row exists', JSON.stringify(scenario7Job));
     expect(scenario7Job?.status === JOB_STATUS.COMPLETED, 'SCENARIO 7: the job completed (status=completed)', JSON.stringify(scenario7Job));
     expect(scenario7Job?.attempts === 0, 'SCENARIO 7: the job completed on its first attempt (attempts=0, no job-level retry)', JSON.stringify(scenario7Job));
+    completed = true;
   } finally {
     if (failures.length > 0 && printStubStateOnFailure) {
       printStubStateOnFailure();
@@ -1695,7 +1775,7 @@ async function main(): Promise<void> {
     // (2) kill the child server and await its exit, exactly as before;
     // (3) only THEN stop the stub -- a stub stopped while the server is
     // still alive could cut off an in-flight loop request; (4) remove the
-    // disposable home.
+    // disposable home. The scratch folder stays when the run did not pass.
     if (sessionEId && proc) {
       try {
         const controller = new AbortController();
@@ -1714,11 +1794,19 @@ async function main(): Promise<void> {
     if (stubServer) {
       stubServer.stop(true);
     }
-    try {
-      rmSync(scratchRoot, { recursive: true, force: true });
-      console.log(`\n==> cleaned up scratch root: ${scratchRoot}`);
-    } catch (err) {
-      console.error(`==> WARNING: failed to clean up ${scratchRoot}: ${String(err)}`);
+    if (anthropicStub) {
+      console.log(`\n==> anthropic stub: ${anthropicStub.requests.length} request(s), nothing billed`);
+      await anthropicStub.stop();
+    }
+    if (completed && failures.length === 0) {
+      try {
+        rmSync(scratchRoot, { recursive: true, force: true });
+        console.log(`\n==> cleaned up scratch root: ${scratchRoot}`);
+      } catch (err) {
+        console.error(`==> WARNING: failed to clean up ${scratchRoot}: ${String(err)}`);
+      }
+    } else {
+      console.error(`\n==> scratch root kept for inspection: ${scratchRoot}`);
     }
   }
 

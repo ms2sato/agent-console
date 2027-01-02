@@ -74,6 +74,8 @@ describe('pause_session / resume_session (MCP tools)', () => {
   let worktreeService: WorktreeService;
   let agentDirectory: AgentDirectory;
 
+  /** The sessions the mounted app treats as declared in the bootstrap config. */
+  const managedSessionIds = new Set<string>();
   async function mountMcpApp(authOpts?: {
     mcpAuthMode?: McpAuthMode;
     mcpTokenRegistry?: McpTokenRegistry;
@@ -100,6 +102,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
       fetchPullRequestUrl: async () => null,
       mcpAuthMode: authOpts?.mcpAuthMode,
       mcpTokenRegistry: authOpts?.mcpTokenRegistry,
+      isManagedSession: (id) => managedSessionIds.has(id),
     });
     app = new Hono();
     app.route('', mcpApp);
@@ -118,6 +121,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
   }
 
   beforeEach(async () => {
+    managedSessionIds.clear();
     await closeDatabase();
     setupMemfs({
       [`${TEST_REPO_PATH}/.git/HEAD`]: 'ref: refs/heads/main',
@@ -207,7 +211,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
     osUid: number,
     username: string,
     worktreeId: string,
-    opts: { repositoryId?: string; parentSessionId?: string } = {},
+    opts: { repositoryId?: string; parentSessionId?: string; agentId?: string } = {},
   ): Promise<{ sessionId: string; userId: string; workerId: string }> {
     const owner = await userRepository.upsertByOsUid(osUid, username, `/home/${username}`);
     const repositoryId = opts.repositoryId ?? TEST_REPO_ID;
@@ -218,7 +222,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
         locationPath,
         repositoryId,
         worktreeId,
-        agentId: 'claude-code-builtin',
+        agentId: opts.agentId ?? 'claude-code-builtin',
         parentSessionId: opts.parentSessionId,
       },
       { createdBy: owner.id },
@@ -246,6 +250,90 @@ describe('pause_session / resume_session (MCP tools)', () => {
   // ---------- pause_session ----------
 
   describe('pause_session', () => {
+    describe('a session declared in the bootstrap config', () => {
+      const MANAGED_REFUSAL =
+        "This session is declared in the server's bootstrap config and is kept running by the server. " +
+        'An agent cannot close, remove, pause or resume it. Ask a person to pause it (to stop it) or resume it in the UI; the server itself resumes one that it paused. To remove it for good, remove it from the config file, restart the server, then delete it in the UI.';
+
+      async function parentAndChild() {
+        const parent = await createWorktreeSession(9201, 'managed-parent', 'main');
+        const child = await createWorktreeSession(9202, 'managed-child', 'feature', { parentSessionId: parent.sessionId });
+        managedSessionIds.add(child.sessionId);
+        return { parent, child };
+      }
+
+      async function pause(sessionId: string, fromSessionId: string) {
+        return callTool(app, mcpSessionId, 'pause_session', { sessionId, fromSessionId }, nextId++);
+      }
+
+      for (const state of ['live', 'paused'] as const) {
+        it(`is refused when ${state}, with nothing killed or written`, async () => {
+          const { parent, child } = await parentAndChild();
+          if (state === 'paused') await sessionManager.pauseSession(child.sessionId, 'user');
+          const rowBefore = await sessionRepository.findById(child.sessionId);
+          const killedBefore = ptyFactory.instances.map((pty) => pty.killed);
+          const spy = spyOn(sessionManager, 'pauseSession');
+          try {
+            const response = await pause(child.sessionId, parent.sessionId);
+
+            expect(response.result?.isError).toBe(true);
+            expect((parseToolResult(response) as { error: string }).error).toBe(MANAGED_REFUSAL);
+            expect(spy).not.toHaveBeenCalled();
+            expect(await sessionRepository.findById(child.sessionId)).toEqual(rowBefore);
+            expect(ptyFactory.instances.map((pty) => pty.killed)).toEqual(killedBefore);
+          } finally {
+            spy.mockRestore();
+          }
+        });
+      }
+
+      for (const state of ['live', 'paused'] as const) {
+        it(`resume_session is refused when ${state}, with nothing started or written`, async () => {
+          const { parent, child } = await parentAndChild();
+          if (state === 'paused') await sessionManager.pauseSession(child.sessionId, 'user');
+          const rowBefore = await sessionRepository.findById(child.sessionId);
+          const spawnedBefore = ptyFactory.instances.length;
+          const spy = spyOn(sessionManager, 'resumeSession');
+          try {
+            const response = await callTool(
+              app,
+              mcpSessionId,
+              'resume_session',
+              { sessionId: child.sessionId, fromSessionId: parent.sessionId },
+              nextId++,
+            );
+
+            expect(response.result?.isError).toBe(true);
+            expect((parseToolResult(response) as { error: string }).error).toBe(MANAGED_REFUSAL);
+            expect(spy).not.toHaveBeenCalled();
+            expect(await sessionRepository.findById(child.sessionId)).toEqual(rowBefore);
+            expect(ptyFactory.instances.length).toBe(spawnedBefore);
+          } finally {
+            spy.mockRestore();
+          }
+        });
+      }
+
+      it('leaves an unrelated caller with the authorization error', async () => {
+        const { child } = await parentAndChild();
+        const unrelated = await createWorktreeSession(9203, 'managed-unrelated', 'other');
+
+        const response = await pause(child.sessionId, unrelated.sessionId);
+
+        expect((parseToolResult(response) as { error: string }).error).toContain('may not pause or resume');
+      });
+
+      it('does not keep a session made by hand from being paused', async () => {
+        const { parent } = await parentAndChild();
+        const byHand = await createWorktreeSession(9204, 'by-hand-child', 'by-hand', { parentSessionId: parent.sessionId });
+
+        const response = await pause(byHand.sessionId, parent.sessionId);
+
+        expect(response.result?.isError).toBeUndefined();
+        expect(sessionManager.getSession(byHand.sessionId)).toBeUndefined();
+      });
+    });
+
     it('parent pauses a live worktree child', async () => {
       const parent = await createWorktreeSession(9101, 'parent-pauser', 'main');
       const child = await createWorktreeSession(9102, 'child-pausee', 'feature', { parentSessionId: parent.sessionId });
@@ -268,7 +356,8 @@ describe('pause_session / resume_session (MCP tools)', () => {
       expect(spy).toHaveBeenCalledTimes(1);
       // Issue #2333: the caller's own session id threads through as the
       // hook-command context's provenance.
-      expect(spy.mock.calls[0]).toEqual([child.sessionId, parent.sessionId]);
+      expect(spy.mock.calls[0]).toEqual([child.sessionId, 'agent', parent.sessionId]);
+      expect((await sessionRepository.findById(child.sessionId))?.pausedOrigin).toBe('agent');
       spy.mockRestore();
 
       expect(sessionManager.getSession(child.sessionId)).toBeUndefined();
@@ -435,7 +524,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
     it('parent resumes a paused child: resumeSession called once, changed:true', async () => {
       const parent = await createWorktreeSession(9201, 'parent-resumer', 'main');
       const child = await createWorktreeSession(9202, 'child-resumee', 'feature', { parentSessionId: parent.sessionId });
-      await sessionManager.pauseSession(child.sessionId);
+      await sessionManager.pauseSession(child.sessionId, 'user');
       expect(sessionManager.getSession(child.sessionId)).toBeUndefined();
 
       const spy = spyOn(sessionManager, 'resumeSession');
@@ -485,7 +574,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
     it('resumeSession resolves null: error', async () => {
       const parent = await createWorktreeSession(9205, 'parent-resumer-3', 'main');
       const child = await createWorktreeSession(9206, 'child-resumee-3', 'feature', { parentSessionId: parent.sessionId });
-      await sessionManager.pauseSession(child.sessionId);
+      await sessionManager.pauseSession(child.sessionId, 'user');
 
       // Simulates the real null-producing cases (path gone / concurrent
       // resume in flight) without reproducing their setup, same convention
@@ -502,15 +591,69 @@ describe('pause_session / resume_session (MCP tools)', () => {
 
       expect(response.result?.isError).toBe(true);
       const data = parseToolResult(response) as { error: string };
-      expect(data.error).toContain('Failed to resume session');
-      expect(data.error).toContain(child.sessionId);
+      expect(data.error).toBe(`Session not found: ${child.sessionId}`);
       spy.mockRestore();
+    });
+
+    async function resumeAsParent(parentId: string, childId: string): Promise<string> {
+      const response = await callTool(
+        app,
+        mcpSessionId,
+        'resume_session',
+        { sessionId: childId, fromSessionId: parentId },
+        nextId++,
+      );
+      expect(response.result?.isError).toBe(true);
+      expect(sessionManager.getSession(childId)).toBeUndefined();
+      return (parseToolResult(response) as { error: string }).error;
+    }
+
+    it('a refused agent command: the refusal message', async () => {
+      const agent = await agentManager.registerAgent({
+        name: 'refused-on-continue',
+        commandTemplate: 'run {{prompt}}',
+        continueTemplate: 'run {{extra:a\tb}}',
+      });
+      const parent = await createWorktreeSession(9221, 'parent-refused', 'main');
+      const child = await createWorktreeSession(9222, 'child-refused', 'feature', {
+        parentSessionId: parent.sessionId,
+        agentId: agent.id,
+      });
+      await sessionManager.pauseSession(child.sessionId, 'user');
+
+      expect(await resumeAsParent(parent.sessionId, child.sessionId)).toBe(
+        'The value of extra contains a control character and cannot be used in the agent command.',
+      );
+    });
+
+    it('a terminal that cannot start: the fixed text', async () => {
+      const parent = await createWorktreeSession(9223, 'parent-failed', 'main');
+      const child = await createWorktreeSession(9224, 'child-failed', 'feature', { parentSessionId: parent.sessionId });
+      await sessionManager.pauseSession(child.sessionId, 'user');
+      ptyFactory.spawn.mockImplementationOnce(() => {
+        throw new Error('spawn failed at /secret/path');
+      });
+
+      expect(await resumeAsParent(parent.sessionId, child.sessionId)).toBe(
+        'The session could not be started. See the server log.',
+      );
+    });
+
+    it('another operation in progress: the fixed text', async () => {
+      const parent = await createWorktreeSession(9225, 'parent-busy', 'main');
+      const child = await createWorktreeSession(9226, 'child-busy', 'feature', { parentSessionId: parent.sessionId });
+      await sessionManager.pauseSession(child.sessionId, 'user');
+      expect(sessionManager.acquireSessionLifecycleLock(child.sessionId)).toBe(true);
+
+      expect(await resumeAsParent(parent.sessionId, child.sessionId)).toBe(
+        'Another operation on this session is in progress. Try again shortly.',
+      );
     });
 
     it('orphaned persisted row: error carrying SessionOrphanedError\'s message', async () => {
       const parent = await createWorktreeSession(9207, 'parent-resumer-4', 'main');
       const child = await createWorktreeSession(9208, 'child-resumee-4', 'feature', { parentSessionId: parent.sessionId });
-      await sessionManager.pauseSession(child.sessionId);
+      await sessionManager.pauseSession(child.sessionId, 'user');
       await sessionRepository.update(child.sessionId, { recoveryState: 'orphaned' });
 
       const response = await callTool(
@@ -530,7 +673,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
     it('unrelated caller: error, and resumeSession not called', async () => {
       const parent = await createWorktreeSession(9209, 'parent-resumer-5', 'main');
       const child = await createWorktreeSession(9210, 'child-resumee-5', 'feature', { parentSessionId: parent.sessionId });
-      await sessionManager.pauseSession(child.sessionId);
+      await sessionManager.pauseSession(child.sessionId, 'user');
       const unrelated = await createWorktreeSession(9211, 'unrelated-caller-resume', 'other');
 
       const spy = spyOn(sessionManager, 'resumeSession');
@@ -555,7 +698,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
         repositoryId: TEST_REPO_ID,
         parentSessionId: parentA.sessionId,
       });
-      await sessionManager.pauseSession(child.sessionId);
+      await sessionManager.pauseSession(child.sessionId, 'user');
 
       const orchestratorB = await createWorktreeSession(9214, 'orchestrator-repo-b', 'main-b', {
         repositoryId: TEST_REPO_ID_2,
@@ -591,7 +734,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
         repositoryId: TEST_REPO_ID,
         parentSessionId: unrelatedParent.sessionId,
       });
-      await sessionManager.pauseSession(delegate.sessionId);
+      await sessionManager.pauseSession(delegate.sessionId, 'user');
 
       const response = await callTool(
         app,
@@ -619,7 +762,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
     it('pause_session: an unrelated caller is refused against an ALREADY-PAUSED target (not a false changed:false)', async () => {
       const parent = await createWorktreeSession(9301, 'parent-pauser-m5', 'main');
       const child = await createWorktreeSession(9302, 'child-pausee-m5', 'feature', { parentSessionId: parent.sessionId });
-      await sessionManager.pauseSession(child.sessionId);
+      await sessionManager.pauseSession(child.sessionId, 'user');
       const unrelated = await createWorktreeSession(9303, 'unrelated-caller-m5', 'other');
 
       const response = await callTool(
@@ -721,7 +864,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
     it('default call: no paused session in the list, and getAllPausedSessions is NOT called', async () => {
       const parent = await createWorktreeSession(9401, 'parent-list-1', 'main');
       const child = await createWorktreeSession(9402, 'child-list-1', 'feature', { parentSessionId: parent.sessionId });
-      await sessionManager.pauseSession(child.sessionId);
+      await sessionManager.pauseSession(child.sessionId, 'user');
 
       const spy = spyOn(sessionManager, 'getAllPausedSessions');
       const response = await callTool(app, mcpSessionId, 'list_sessions', {}, nextId++);
@@ -751,7 +894,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
     it('includePaused:true with one paused session: paused:true, pausedAt present, activityState unknown; the live parent gets paused:false', async () => {
       const parent = await createWorktreeSession(9404, 'parent-list-3', 'main');
       const child = await createWorktreeSession(9405, 'child-list-3', 'feature', { parentSessionId: parent.sessionId });
-      await sessionManager.pauseSession(child.sessionId);
+      await sessionManager.pauseSession(child.sessionId, 'user');
 
       const response = await callTool(app, mcpSessionId, 'list_sessions', { includePaused: true }, nextId++);
 
@@ -788,7 +931,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
         // reaches this mock -- so `child` is captured as live in `result`
         // below -- and only now does it pause, before the real paused list
         // is read.
-        await sessionManager.pauseSession(child.sessionId);
+        await sessionManager.pauseSession(child.sessionId, 'user');
         return realGetAllPausedSessions();
       });
 
@@ -834,7 +977,7 @@ describe('pause_session / resume_session (MCP tools)', () => {
 
     it('paused session: paused:true, pausedAt present', async () => {
       const { sessionId } = await createWorktreeSession(9502, 'status-paused', 'main');
-      await sessionManager.pauseSession(sessionId);
+      await sessionManager.pauseSession(sessionId, 'user');
 
       const response = await callTool(app, mcpSessionId, 'get_session_status', { sessionId }, nextId++);
 

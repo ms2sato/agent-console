@@ -1,6 +1,6 @@
-import type { Kysely, Transaction } from 'kysely';
+import { type Kysely, type Transaction, sql } from 'kysely';
 import type { SessionRepository, SessionRef, SessionUpdateFields } from './session-repository.js';
-import type { PersistedSession } from './persisted-types.js';
+import type { PauseOrigin, PersistedSession, SessionPause } from './persisted-types.js';
 import type { Database, Session } from '../database/schema.js';
 import { createLogger } from '../lib/logger.js';
 import {
@@ -205,6 +205,36 @@ export class SqliteSessionRepository implements SessionRepository {
     logger.debug({ sessionId: id }, 'Session deleted');
   }
 
+  async restorePause(id: string, foundPausedAt: string | null, pause: SessionPause): Promise<boolean> {
+    // One statement: a pause written between a read and a write would be lost.
+    // Both CASE expressions see the row as it was before this update.
+    const restorable =
+      foundPausedAt === null
+        ? sql<boolean>`paused_at IS NULL`
+        : sql<boolean>`paused_at IS NULL OR paused_at = ${foundPausedAt}`;
+    const result = await this.db
+      .updateTable('sessions')
+      .set({
+        updated_at: new Date().toISOString(),
+        server_pid: null,
+        paused_at: sql<string>`CASE WHEN ${restorable} THEN ${pause.pausedAt} ELSE paused_at END`,
+        paused_origin: sql<PauseOrigin | null>`CASE WHEN ${restorable} THEN ${pause.origin} ELSE paused_origin END`,
+      })
+      .where('id', '=', id)
+      .executeTakeFirst();
+    return result.numUpdatedRows > 0n;
+  }
+
+  async setPauseOrigin(id: string, pausedAt: string, origin: PauseOrigin): Promise<boolean> {
+    const result = await this.db
+      .updateTable('sessions')
+      .set({ updated_at: new Date().toISOString(), paused_origin: origin })
+      .where('id', '=', id)
+      .where('paused_at', '=', pausedAt)
+      .executeTakeFirst();
+    return result.numUpdatedRows > 0n;
+  }
+
   async update(id: string, updates: SessionUpdateFields): Promise<boolean> {
     const now = new Date().toISOString();
 
@@ -230,8 +260,9 @@ export class SqliteSessionRepository implements SessionRepository {
     if (updates.worktreeId !== undefined) {
       updateValues.worktree_id = updates.worktreeId;
     }
-    if (updates.pausedAt !== undefined) {
-      updateValues.paused_at = updates.pausedAt ?? null;
+    if (updates.pause !== undefined) {
+      updateValues.paused_at = updates.pause?.pausedAt ?? null;
+      updateValues.paused_origin = updates.pause?.origin ?? null;
     }
     if (updates.recoveryState !== undefined) {
       updateValues.recovery_state = updates.recoveryState;
@@ -241,6 +272,12 @@ export class SqliteSessionRepository implements SessionRepository {
     }
     if (updates.orphanedReason !== undefined) {
       updateValues.orphaned_reason = updates.orphanedReason ?? null;
+    }
+    if (updates.parentSessionId !== undefined) {
+      updateValues.parent_session_id = updates.parentSessionId;
+    }
+    if (updates.parentWorkerId !== undefined) {
+      updateValues.parent_worker_id = updates.parentWorkerId;
     }
 
     const result = await this.db

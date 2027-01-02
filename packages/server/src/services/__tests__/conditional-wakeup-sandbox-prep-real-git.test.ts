@@ -50,6 +50,7 @@ function fakePolicyManagers(opts: {
       isDeleting: () => false,
       isPausing: () => false,
       isConverting: () => false,
+      isWorkerRemovedFromLiveSession: () => false,
     },
     repositoryManager: { getRepository: (id) => repositories[id] },
   };
@@ -126,6 +127,9 @@ describe('ConditionalWakeupManager: SandboxPreparationError via a real git ENOEN
           repositoryManager,
           null,
           resolveEmbeddedAgentSandboxConfigFn,
+          undefined,
+          // This case is about the sandbox preparation itself, so the folder question answers ok.
+          { checkFolder: async () => ({ outcome: 'ok' }) },
         );
 
         const wakeup = await elevatedManager.createWakeup({

@@ -399,49 +399,6 @@ describe('writePtyNotification: onSubmitted', () => {
   }
 });
 
-describe('writePtyNotification: onEnterAttempted', () => {
-  const params = {
-    kind: 'internal-timer' as const,
-    tag: 'internal:timer' as const,
-    fields: { timerId: 't', action: 'check', fireCount: '1', nextIntervalSeconds: '60', nextFireAt: '2026-01-01T00:01:00.000Z' },
-    intent: 'inform' as const,
-  };
-
-  for (const outcome of ['written', 'rejected', 'throws'] as const) {
-    it(`is called once after the delay when the Enter is ${outcome}`, () => {
-      jest.useFakeTimers();
-      try {
-        const onEnterAttempted = mock(() => {});
-        const writeInput = (data: string): boolean => {
-          if (data !== '\r') return true;
-          if (outcome === 'throws') throw new Error('disposed');
-          return outcome === 'written';
-        };
-        writePtyNotification({ ...params, writeInput }, undefined, onEnterAttempted);
-
-        jest.advanceTimersByTime(NOTIFICATION_ENTER_DELAY_MS - 1);
-        expect(onEnterAttempted).not.toHaveBeenCalled();
-        jest.advanceTimersByTime(1);
-        expect(onEnterAttempted).toHaveBeenCalledTimes(1);
-      } finally {
-        jest.useRealTimers();
-      }
-    });
-  }
-
-  it('is not called when the text was rejected', () => {
-    jest.useFakeTimers();
-    try {
-      const onEnterAttempted = mock(() => {});
-      writePtyNotification({ ...params, writeInput: () => false }, undefined, onEnterAttempted);
-      jest.advanceTimersByTime(NOTIFICATION_ENTER_DELAY_MS * 2);
-      expect(onEnterAttempted).not.toHaveBeenCalled();
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-});
-
 describe('writePtyNotification: NOTIFICATION_ENTER_DELAY_MS', () => {
   it('is the exact time between the text and its Enter', () => {
     jest.useFakeTimers();
@@ -1005,5 +962,26 @@ describe('buildTimerNotificationFields', () => {
     expect(text).not.toContain('nextIntervalSeconds');
     expect(text).not.toContain('late=');
     expect(text).not.toContain('undefined');
+  });
+});
+
+describe('a notice line typed into a plain shell', () => {
+  it('starts with the bracketed kind and keeps a hostile value inside single quotes', () => {
+    const hostile = "$(touch x) `id`; it's";
+    const text = buildPtyNotificationText({
+      kind: 'internal-message',
+      tag: 'internal:message',
+      fields: { source: 'session', from: hostile, summary: hostile, path: '/tmp/m.md' },
+      intent: 'triage',
+      timestamp: '2026-01-01T00:00:00.000Z',
+    });
+
+    const line = text.replace(/^\n/, '');
+    expect(line.split(' ')[0]).toBe('[internal:message]');
+    expect(line).not.toContain('\n');
+    const quoted = "'$(touch x) `id`; it'\\''s'";
+    expect(line).toContain(`from=${quoted} summary=${quoted} `);
+    // With the quoted spans removed, nothing the shell would act on is left.
+    expect(line.replace(/'[^']*'|\\'/g, '')).not.toMatch(/[$`;&|<>()]/);
   });
 });

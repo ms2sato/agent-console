@@ -30,6 +30,11 @@ const EXITED_SNAPSHOT: TerminalSnapshot = Object.freeze({
   retentionFloorReached: false,
 }) as TerminalSnapshot;
 
+const FAILED_SNAPSHOT: TerminalSnapshot = Object.freeze({
+  ...EXITED_SNAPSHOT,
+  workerError: { code: 'PATH_NOT_FOUND' as const, message: 'gone' },
+});
+
 const stubInstance: TerminalInstance = {
   subscribe: () => () => {},
   getSnapshot: () => EXITED_SNAPSHOT,
@@ -54,9 +59,20 @@ const mockGetOrCreateTerminal = mock(
 );
 
 import { act, cleanup, screen } from '@testing-library/react';
-import { renderWithRouter } from '../../../test/renderWithRouter';
+import { renderWithRouter as renderRouted } from '../../../test/renderWithRouter';
+import { SessionDataContext } from '../../../contexts/root-contexts';
+import { MANAGED_SESSION_DELETE_NOTICE } from '../../sessions/ManagedSessionNotice';
+import type { Session } from '@agent-console/shared';
 import { TerminalAdapter } from '../TerminalAdapter';
 import { setAuthMode, _reset as resetAuth } from '../../../lib/auth';
+
+function renderWithRouter(ui: React.ReactElement, sessions: Session[] = []) {
+  return renderRouted(
+    <SessionDataContext.Provider value={{ sessions, wsInitialized: true, workerActivityStates: {} }}>
+      {ui}
+    </SessionDataContext.Provider>,
+  );
+}
 
 // Fully-typed MediaQueryList stub (no double-cast); TerminalKeyboardInput's
 // useIsMobile only reads `.matches`.
@@ -194,6 +210,40 @@ describe('TerminalAdapter', () => {
       if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
       else Reflect.deleteProperty(navigator, 'clipboard');
     }
+  });
+
+  // NOTE: `managedByConfig` is injected by a mock factory here; the
+  // WebSocket/valibot parse path is not exercised (see packages/integration/src/).
+  it('recovery view: says a managed session comes back, and says nothing for a hand-made one', async () => {
+    const failed: TerminalInstance = {
+      ...stubInstance,
+      getSnapshot: () => FAILED_SNAPSHOT,
+    };
+    const view = (managedByConfig?: true) =>
+      renderWithRouter(<TerminalAdapter sessionId="s" workerId="w" createInstance={() => failed} />, [
+        {
+          type: 'quick',
+          id: 's',
+          locationPath: '/tmp/s',
+          status: 'active',
+          activationState: 'running',
+          createdAt: '2026-01-01T00:00:00Z',
+          workers: [],
+          isShared: false,
+          prepareForConversion: null,
+          recoveryState: 'healthy',
+          managedByConfig,
+        },
+      ]);
+
+    await act(async () => view(true));
+    expect(screen.getByRole('button', { name: 'Delete Session' })).toBeTruthy();
+    expect(screen.getByText(MANAGED_SESSION_DELETE_NOTICE)).toBeTruthy();
+
+    cleanup();
+    await act(async () => view());
+    expect(screen.getByRole('button', { name: 'Delete Session' })).toBeTruthy();
+    expect(screen.queryByText(MANAGED_SESSION_DELETE_NOTICE)).toBeNull();
   });
 
   it('omits the store option when stripScrollbackClear is undefined', async () => {

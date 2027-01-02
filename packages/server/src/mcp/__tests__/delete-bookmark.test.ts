@@ -80,6 +80,7 @@ describe('delete_bookmark', () => {
     omitSharedAccountRegistry?: boolean;
   }): Promise<void> {
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,
@@ -566,6 +567,7 @@ describe('delete_bookmark', () => {
         },
       };
       const mcpApp = createMcpApp({
+        isManagedSession: () => false,
         sessionManager,
         repositoryManager,
         agentManager,

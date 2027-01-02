@@ -27,6 +27,10 @@ export const UI_AGENT_OPERATIONS = {
     exposed: true,
     via: 'ActiveSessionsSidebar restart-all button (title="Restart all agents")',
   },
+  restartOne: {
+    exposed: true,
+    via: 'SessionSettingsMenu "Restart Session" item (RestartSessionDialog)',
+  },
   setWorkerParameters: {
     exposed: true,
     via: 'EmbeddedAgentWorkerView "Model and effort" disclosure; TerminalAgentModelDialog (session settings "Model..." item)',

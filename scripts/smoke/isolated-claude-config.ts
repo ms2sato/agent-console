@@ -21,10 +21,8 @@
  * NOT an entry point (`test-trigger.md`'s "Exceptions to the reachability
  * rule"): it has no top-level entry-point guard and no `main()`, and
  * running it directly does nothing. It is a shared library, reachable
- * through its consumer, `check-mcp-pause-resume.ts`.
- *
- * Deliberately NOT wired into `check-webhook-issue-label-routing.ts` --
- * that migration is tracked separately as Issue #2317.
+ * through its consumers, among them `check-mcp-pause-resume.ts` and
+ * `check-webhook-issue-label-routing.ts`.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
@@ -97,8 +95,15 @@ function stripApiKeyFields(config: Record<string, unknown>): Record<string, unkn
  * `apikey`, case-insensitive -- e.g. `primaryApiKey`) stripped before the
  * copy is written. `claudeConfigDir` is created (mode 0700) if it does not
  * already exist; the written `.claude.json` is mode 0600.
+ *
+ * With `{ base: 'minimal' }` no person's file is read: the config starts from
+ * a completed onboarding and the trusted folders only.
  */
-export function seedIsolatedClaudeConfig(claudeConfigDir: string, trustedProjectDirs: string[]): void {
+export function seedIsolatedClaudeConfig(
+  claudeConfigDir: string,
+  trustedProjectDirs: string[],
+  options: { base?: 'user-copy' | 'minimal' } = {},
+): void {
   mkdirSync(claudeConfigDir, { recursive: true, mode: 0o700 });
 
   const realClaudeConfigPath = path.join(
@@ -106,10 +111,14 @@ export function seedIsolatedClaudeConfig(claudeConfigDir: string, trustedProject
     '.claude.json',
   );
   let baseClaudeConfig: Record<string, unknown> = {};
-  try {
-    baseClaudeConfig = JSON.parse(readFileSync(realClaudeConfigPath, 'utf-8')) as Record<string, unknown>;
-  } catch {
-    // No real ~/.claude.json (or it is unreadable) -- proceed with an empty base.
+  if (options.base === 'minimal') {
+    baseClaudeConfig = { hasCompletedOnboarding: true, theme: 'dark' };
+  } else {
+    try {
+      baseClaudeConfig = JSON.parse(readFileSync(realClaudeConfigPath, 'utf-8')) as Record<string, unknown>;
+    } catch {
+      // No real ~/.claude.json (or it is unreadable) -- proceed with an empty base.
+    }
   }
 
   const projectsBase = (baseClaudeConfig.projects ?? {}) as Record<string, unknown>;

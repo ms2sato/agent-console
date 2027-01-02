@@ -1,9 +1,10 @@
-import { describe, it, expect, mock, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, mock, beforeEach, afterEach, spyOn } from 'bun:test';
 import { screen, fireEvent, cleanup, waitFor, act, within } from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
 import { renderWithRouter } from '../../../test/renderWithRouter';
 import { waitForAbsent } from '../../../test/waitForAbsent';
 import { ActiveSessionsSidebar, formatRestartMessage } from '../ActiveSessionsSidebar';
+import { MANAGED_SESSION_DELETE_NOTICE } from '../../sessions/ManagedSessionNotice';
 import { QUICK_SESSIONS_GROUP_KEY } from '../group-sessions-by-repository';
 import {
   SIDEBAR_COLLAPSED_WIDTH,
@@ -12,6 +13,7 @@ import {
 import type { SessionWithActivity } from '../../../hooks/useActiveSessionsWithActivity';
 import { useSessionViewMode } from '../../../hooks/useSessionViewMode';
 import { useRepositoryRegistrySync } from '../../../hooks/useRepositoryRegistrySync';
+import { resumeSession } from '../../../lib/api';
 import { setAuthMode, setCurrentUser, setSharedAccountsAvailable, _reset as resetAuth } from '../../../lib/auth';
 import { repositoryKeys } from '../../../lib/query-keys';
 import { SessionStopTasksContext } from '../../../contexts/root-contexts';
@@ -33,6 +35,7 @@ import { completeWireBody } from '../../../test/wire-fixtures';
 const originalGlobalFetch = globalThis.fetch;
 let repositoriesResponse: { repositories: Repository[] } = { repositories: [] };
 let orchestratorDesignationCalls: Array<{ method: string; sessionId: string }> = [];
+let resumeRefusal: { error: string; code: string } | null = null;
 
 function installGlobalFetchMock() {
   globalThis.fetch = Object.assign(
@@ -42,6 +45,12 @@ function installGlobalFetchMock() {
       if (url.includes('/api/repositories') && method === 'GET') {
         return new Response(JSON.stringify(completeWireBody(repositoriesResponse)), {
           status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (resumeRefusal && method === 'POST' && /\/api\/sessions\/[^/]+\/resume$/.test(url)) {
+        return new Response(JSON.stringify(resumeRefusal), {
+          status: 409,
           headers: { 'content-type': 'application/json' },
         });
       }
@@ -161,6 +170,7 @@ describe('ActiveSessionsSidebar', () => {
     resetAuth();
     repositoriesResponse = { repositories: [] };
     orchestratorDesignationCalls = [];
+    resumeRefusal = null;
     installGlobalFetchMock();
   });
 
@@ -668,6 +678,53 @@ describe('ActiveSessionsSidebar', () => {
       }
     });
 
+    it.each([
+      {
+        kind: 'quick',
+        session: createMockQuickSession({ locationPath: 'gone-folder', pausedAt: '2026-01-01T00:00:00Z' }),
+        refusal: {
+          error: "This session's folder was not found. Put it back, then resume again.",
+          code: 'session_folder_missing',
+        },
+      },
+      {
+        kind: 'worktree',
+        session: createMockWorktreeSession({ title: 'gone-folder', pausedAt: '2026-01-01T00:00:00Z' }),
+        refusal: {
+          error: "This session's folder could not be read (EACCES). Fix the access, then resume again.",
+          code: 'session_folder_unreadable',
+        },
+      },
+    ])('shows the server sentence and stays put when resuming a $kind session is refused', async ({ session, refusal }) => {
+      resumeRefusal = refusal;
+      const errorSpy = spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const { router } = await renderWithRouter(
+          <ActiveSessionsSidebar
+            {...defaultProps()}
+            pausedSessions={[session]}
+            onResumeSession={async (id) => {
+              await resumeSession(id);
+            }}
+          />
+        );
+
+        fireEvent.click(screen.getByText('Paused').closest('button')!);
+        expect(screen.queryByRole('alertdialog')).toBeNull();
+        fireEvent.click(screen.getByText('gone-folder').closest('button')!);
+
+        const dialog = await screen.findByRole('alertdialog');
+        expect(within(dialog).getByText('Resume Failed')).toBeTruthy();
+        expect(within(dialog).getByText(refusal.error)).toBeTruthy();
+        expect(router.state.location.pathname).toBe('/');
+
+        fireEvent.click(within(dialog).getByRole('button', { name: 'OK' }));
+        await waitForAbsent(() => screen.queryByRole('alertdialog'));
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
     it('should sort paused sessions deterministically when pausedAt values are equal', async () => {
       const samePausedAt = '2025-02-01T00:00:00Z';
       const pausedSessions = [
@@ -1159,6 +1216,34 @@ describe('ActiveSessionsSidebar', () => {
         expect.objectContaining({ sessionId: 'paused-session-1', action: 'stop' })
       );
       expect(onResumeSession).not.toHaveBeenCalled();
+    });
+
+    // NOTE: `managedByConfig` is injected by a mock factory here; the
+    // WebSocket/valibot parse path is not exercised (see packages/integration/src/).
+    it('the End dialog says a managed paused session comes back, and says nothing for a hand-made one', async () => {
+      const openDialog = async (overrides: Partial<Session>) => {
+        await renderWithRouter(
+          <SessionStopTasksContext.Provider value={createStopTasks()}>
+            <ActiveSessionsSidebar
+              {...defaultProps()}
+              pausedSessions={[createPausedSession({ repositoryName: 'repo-to-end', ...overrides })]}
+              onResumeSession={mock(() => {})}
+            />
+          </SessionStopTasksContext.Provider>
+        );
+        fireEvent.click(screen.getByText('Paused').closest('button')!);
+        await act(async () => {
+          fireEvent.click(screen.getByRole('button', { name: 'End session repo-to-end' }));
+        });
+        await screen.findByRole('button', { name: 'End Session' });
+      };
+
+      await openDialog({ managedByConfig: true });
+      expect(screen.getByText(MANAGED_SESSION_DELETE_NOTICE)).toBeTruthy();
+
+      cleanup();
+      await openDialog({});
+      expect(screen.queryByText(MANAGED_SESSION_DELETE_NOTICE)).toBeNull();
     });
 
     it('clicking End does not bubble to an enclosing click handler', async () => {
@@ -1718,6 +1803,7 @@ describe('ActiveSessionsSidebar view modes (flat / tree)', () => {
     resetAuth();
     repositoriesResponse = { repositories: [] };
     orchestratorDesignationCalls = [];
+    resumeRefusal = null;
     installGlobalFetchMock();
   });
 
@@ -1914,6 +2000,7 @@ describe('Orchestrator flag control (Issue #1643 PR-2)', () => {
     resetAuth();
     repositoriesResponse = { repositories: [] };
     orchestratorDesignationCalls = [];
+    resumeRefusal = null;
     installGlobalFetchMock();
   });
 

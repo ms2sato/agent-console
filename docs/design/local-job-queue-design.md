@@ -22,7 +22,6 @@ This design was triggered by [Issue #129](https://github.com/ms2sato/agent-conso
 
 | Location | Operation | Why Suitable |
 |----------|-----------|--------------|
-| `session-manager.ts` → `deleteOrphanSessions()` | Delete orphan session outputs | Idempotent file deletion, survives restart |
 | `session-manager.ts` → `deleteSession()` | Delete session outputs on user delete | Idempotent file deletion, survives restart |
 | `session-manager.ts` → `removeAgentWorker()` | Delete agent worker output | Idempotent file deletion, survives restart |
 | `session-manager.ts` → `removeTerminalWorker()` | Delete terminal worker output | Idempotent file deletion, survives restart |
@@ -697,7 +696,6 @@ This section provides specific guidance for implementing the job queue, includin
 
 | Location | Context | Current Code |
 |----------|---------|--------------|
-| `session-manager.ts` → `deleteOrphanSessions()` | Orphan session cleanup (server startup) | `void workerOutputFileManager.deleteSessionOutputs(sessionId).catch(...)` |
 | `session-manager.ts` → `deleteSession()` | User deletes session | `void workerOutputFileManager.deleteSessionOutputs(id).catch(...)` |
 | `session-manager.ts` → `removeAgentWorker()` | User deletes agent worker | `void workerOutputFileManager.deleteWorkerOutput(sessionId, workerId).catch(...)` |
 | `session-manager.ts` → `removeTerminalWorker()` | User deletes terminal worker | `void workerOutputFileManager.deleteWorkerOutput(sessionId, workerId).catch(...)` |

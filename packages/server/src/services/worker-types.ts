@@ -164,6 +164,19 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
   activityState: AgentActivityState;
   activityDetector: ActivityDetector | null;  // null when pty is null
   loginShellSentinel?: string;
+  /** Where this activation's Claude Code keeps its files, once read. Not persisted. */
+  claudeConfigDir?: string;
+  /** What the poll of the current conversation remembers about this worker. Not persisted. */
+  conversationPoll?: {
+    /** A person's input at or after this time makes the worker due. */
+    readFrom?: number;
+    unknownReason?: string;
+    /** The id in memory could not be saved; the next tick saves it again. */
+    unsaved?: boolean;
+    /** `refused` or `unreadable` answers in a row since the input at `inputAt`. */
+    failures?: { count: number; inputAt: number };
+    warned: Set<string>;
+  };
   pendingCommand?: string;
   /**
    * Settles when the command has been typed into the shell (the post-sentinel
@@ -185,6 +198,8 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
    * ended at its cap before the agent started from one that ended with the agent running.
    */
   commandInjected: boolean;
+  /** `Date.now()` when `commandInjected` became true; null while it is false. */
+  commandInjectedAt: number | null;
   /** `Date.now()` of the latest post-injection output chunk; null until one arrives. */
   lastOutputAt: number | null;
   /** `Date.now()` of the latest input a person wrote (keystroke or panel message); null until one arrives. */
@@ -194,8 +209,8 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
    * no notice is typed before it. Null until then.
    */
   answerQuietUntil: number | null;
-  /** Called after each post-injection chunk and when the PTY exits; fed to readiness waiters. */
-  postInjectionOutputWaiters: Set<() => void>;
+  /** Called with each post-injection chunk, and with none when the PTY exits. */
+  postInjectionOutputWaiters: Set<(chunk?: string) => void>;
   /**
    * MCP token file delivered to this worker (multi-user mode only); null when
    * no token was minted (single-user, or session lacked createdBy). Used to
@@ -223,6 +238,15 @@ export interface InternalAgentWorker extends InternalPtyWorkerBase {
    * and survives server restart.
    */
   deliverInitialPromptOnActivation: boolean;
+  /**
+   * In memory only: the current activation typed the session's initial prompt into the terminal.
+   * Reset on each activation.
+   */
+  typedInitialPrompt: boolean;
+  /** In memory only: the current activation attached the session's initial prompt to the command. */
+  initialPromptAttached: boolean;
+  /** In memory only: when the current terminal was spawned; null before the first activation. */
+  activatedAt: number | null;
   /**
    * This worker's model override (agent-surface.md Ruling 3), or `null` when no
    * override is set. A worker's override beats its agent definition's own
@@ -446,3 +470,9 @@ export function isStreamWorker(
 ): w is InternalPtyWorker | InternalEmbeddedAgentWorker {
   return w.type === 'agent' || w.type === 'terminal' || w.type === 'embedded-agent';
 }
+
+/**
+ * What became of a stored notice written to an embedded worker: the process took it into a turn, it exited
+ * without taking it, or a stop was requested first and it has exited. Server-internal, never on the wire.
+ */
+export type WrittenNoticeOutcome = 'taken' | 'exited' | 'stopped';

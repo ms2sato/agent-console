@@ -210,8 +210,10 @@ describe('Client-Server Boundary: prepare for conversion', () => {
     expect(pty.writtenData.join('')).toContain('About the conversion of this session');
     expect(prepareOf()).toEqual({ ...prepared.body.prepareForConversion!, ready: false });
 
-    // The agent works on the submitted message, then falls silent. Output before
-    // the Enter keystroke reads as the echo of typing and is not activity.
+    // The terminal shows the message, and its Enter follows. The agent then works on it
+    // and falls silent. Output before the Enter keystroke reads as the echo of typing
+    // and is not activity.
+    pty.simulateData('the request, as the terminal shows it');
     await until(() => pty.writtenData.at(-1) === '\r');
     for (let i = 0; i < 40; i++) pty.simulateData('working...');
     await until(() => prepareOf()?.ready === true);
@@ -258,7 +260,7 @@ describe('Client-Server Boundary: prepare for conversion', () => {
   it('a paused session is refused with 400, and a remind with no prepare with 409', async () => {
     const before = deliverToClient().messages.length;
     expect(await call('POST', '/remind')).toMatchObject({ status: 409, body: { code: 'conversion_prepare_failed' } });
-    await ctx.sessionManager.pauseSession(sessionId);
+    await ctx.sessionManager.pauseSession(sessionId, 'user');
 
     expect((await call('POST')).status).toBe(400);
     await Bun.sleep(50);

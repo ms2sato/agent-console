@@ -6,7 +6,7 @@
  *
  * Uses mock PTY provider via dependency injection (no mock.module needed).
  */
-import { describe, it, expect, beforeEach, afterEach, mock, jest, spyOn } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock, jest, spyOn, setSystemTime } from 'bun:test';
 import { rootLogger } from '../../lib/logger.js';
 import { createMockPtyFactory } from '../../__tests__/utils/mock-pty.js';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
@@ -348,6 +348,25 @@ describe('WorkerManager', () => {
 
   // ========== PTY Activation Idempotency ==========
 
+  describe('post-injection output waiters', () => {
+    it('are called with the text of each chunk after the command was typed, and with nothing when the process exits', async () => {
+      const worker = createTestAgentWorker();
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+      const pty = ptyFactory.instances.at(-1)!;
+      // The login shell's sentinel, after which the command is typed.
+      pty.simulateData('');
+      const calls: unknown[][] = [];
+      worker.postInjectionOutputWaiters.add((...args: unknown[]) => { calls.push(args); });
+
+      pty.simulateData('first chunk');
+      pty.simulateData('\x1b[2Ksecond');
+
+      expect(calls).toEqual([['first chunk'], ['\x1b[2Ksecond']]);
+      await pty.simulateExit(0);
+      expect(calls.slice(2)).toEqual([[]]);
+    });
+  });
+
   describe('activateAgentWorkerPty', () => {
     it('should spawn a PTY process', async () => {
       const worker = createTestAgentWorker();
@@ -414,7 +433,7 @@ describe('WorkerManager', () => {
 
       const typed = ptyFactory.instances[0].writtenData.find((d) => d.endsWith('\r'))!;
       expect(typed.slice(0, -1)).not.toMatch(/\p{Cc}/u);
-      expect(typed).toEndWith("''\r");
+      expect(typed).toEndWith("''; exit\r");
     });
 
     it('does not add a --model flag when the worker has no override (Issue #1541)', async () => {
@@ -655,7 +674,7 @@ describe('WorkerManager', () => {
         const mockPty = ptyFactory.instances[0];
         const commandWrite = mockPty.writtenData.find((d) => d.endsWith('\r'));
         expect(commandWrite).toBeDefined();
-        expect(commandWrite).toBe("claude '-c'\r");
+        expect(commandWrite).toBe("claude '-c'; exit\r");
       });
     });
 
@@ -701,6 +720,8 @@ describe('WorkerManager', () => {
         worker.deliverInitialPromptOnActivation = true;
         const session = buildInternalQuickSession([], { initialPrompt: HANDOFF, initialPromptDelivered: false });
 
+        session.workers.set(worker.id, worker);
+
         await wm.activateAgentWorkerPty(worker, {
           ...defaultAgentActivationParams,
           session,
@@ -720,6 +741,8 @@ describe('WorkerManager', () => {
         worker.sdkSessionId = FRESH_START_SDK_SESSION_ID;
         worker.deliverInitialPromptOnActivation = false;
         const session = buildInternalQuickSession([], { initialPrompt: HANDOFF, initialPromptDelivered: false });
+
+        session.workers.set(worker.id, worker);
 
         await wm.activateAgentWorkerPty(worker, {
           ...defaultAgentActivationParams,
@@ -804,7 +827,7 @@ describe('WorkerManager', () => {
         });
 
         // Even though a prompt is owed, a non-sentinel worker is NOT re-resolved.
-        expect(lastCommand()).toBe("claude '-c'\r");
+        expect(lastCommand()).toBe("claude '-c'; exit\r");
         expect(worker.sdkSessionId).toBeNull();
         expect(writes).toEqual([]);
       });
@@ -903,6 +926,38 @@ describe('WorkerManager', () => {
 
       expect(worker.pty).toBeNull();
       expect(calls).toEqual([]);
+    });
+  });
+
+  describe('setOnPtyDetached', () => {
+    it.each(['agent', 'terminal'] as const)('is called with the %s worker id when its terminal exits unexpectedly', async (type) => {
+      const calls: string[] = [];
+      workerManager.setOnPtyDetached((workerId) => calls.push(workerId));
+      if (type === 'agent') {
+        await workerManager.activateAgentWorkerPty(createTestAgentWorker('gone'), defaultAgentActivationParams);
+      } else {
+        await workerManager.activateTerminalWorkerPty(createTestTerminalWorker('gone'), defaultTerminalActivationParams);
+      }
+      expect(calls).toEqual([]);
+
+      await ptyFactory.instances[0].simulateExit(1);
+
+      expect(calls).toEqual(['gone']);
+    });
+
+    it('is called by a managed kill, and a throwing callback does not fail the kill', async () => {
+      const calls: string[] = [];
+      workerManager.setOnPtyDetached((workerId) => {
+        calls.push(workerId);
+        throw new Error('callback failed');
+      });
+      const worker = createTestAgentWorker('killed');
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+
+      await workerManager.killWorker(worker, 'session-1');
+
+      expect(calls).toEqual(['killed']);
+      expect(worker.pty).toBeNull();
     });
   });
 
@@ -1219,6 +1274,71 @@ describe('WorkerManager', () => {
     });
   });
 
+  describe('command injection time (commandInjectedAt)', () => {
+    afterEach(() => {
+      setSystemTime();
+      ptyFactory.setAutoEmitSentinel(true);
+    });
+
+    async function activatedBeforeSentinel() {
+      ptyFactory.setAutoEmitSentinel(false);
+      const worker = createTestAgentWorker();
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+      return { worker, mockPty: ptyFactory.instances[ptyFactory.instances.length - 1] };
+    }
+
+    it('is null on a worker that was never activated', () => {
+      expect(createTestAgentWorker().commandInjectedAt).toBeNull();
+    });
+
+    it('is null on a worker restored from persistence', () => {
+      const worker = workerManager
+        .restoreWorkersFromPersistence([
+          {
+            id: 'restored-1', type: 'agent', name: 'Agent', createdAt: new Date().toISOString(), agentId: 'claude-code', pid: null,
+            deliverInitialPromptOnActivation: false, model: null, reasoningEffort: null, sdkSessionId: null,
+          },
+        ])
+        .get('restored-1');
+
+      expect(worker?.type === 'agent' && worker.commandInjectedAt).toBeNull();
+    });
+
+    it('is null before the sentinel and the time of the write once the command is typed', async () => {
+      const { worker, mockPty } = await activatedBeforeSentinel();
+      expect(worker.commandInjectedAt).toBeNull();
+
+      setSystemTime(new Date('2030-01-01T00:00:00.000Z'));
+      mockPty.emitRaw(mockPty.loginShellSentinel! + '\r\n');
+
+      expect(mockPty.writtenData.some((d) => d.endsWith('\r'))).toBe(true);
+      expect(worker.commandInjectedAt).toBe(Date.parse('2030-01-01T00:00:00.000Z'));
+    });
+
+    it('is set at the sentinel when there is nothing to type', async () => {
+      const { worker, mockPty } = await activatedBeforeSentinel();
+      worker.pendingCommand = undefined;
+
+      setSystemTime(new Date('2030-01-01T00:00:00.000Z'));
+      mockPty.emitRaw(mockPty.loginShellSentinel! + '\r\n');
+
+      expect(mockPty.writtenData.some((d) => d.endsWith('\r'))).toBe(false);
+      expect(worker.commandInjected).toBe(true);
+      expect(worker.commandInjectedAt).toBe(Date.parse('2030-01-01T00:00:00.000Z'));
+    });
+
+    it('is null again after a re-activation', async () => {
+      const { worker, mockPty } = await activatedBeforeSentinel();
+      mockPty.emitRaw(mockPty.loginShellSentinel! + '\r\n');
+      expect(worker.commandInjectedAt).not.toBeNull();
+      mockPty.simulateExit(0);
+
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+
+      expect(worker.commandInjectedAt).toBeNull();
+    });
+  });
+
   describe('post-injection output (readiness input)', () => {
     afterEach(() => {
       ptyFactory.setAutoEmitSentinel(true);
@@ -1503,6 +1623,18 @@ describe('WorkerManager', () => {
       expect(history.data).toContain('[internal:agent-spawn-failed]');
     });
 
+    it('T7: the diagnosis names the agent command before the spawn shell', async () => {
+      const worker = createTestAgentWorker();
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+
+      await ptyFactory.instances[ptyFactory.instances.length - 1]!.simulateExit(127);
+
+      const agentAt = worker.outputBuffer.indexOf('the agent command');
+      const shellAt = worker.outputBuffer.indexOf('the spawn shell itself');
+      expect(agentAt).toBeGreaterThan(-1);
+      expect(shellAt).toBeGreaterThan(agentAt);
+    });
+
     it('T3: does not append a synthetic message on a non-127 exit', async () => {
       const worker = createTestAgentWorker();
       await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
@@ -1554,6 +1686,110 @@ describe('WorkerManager', () => {
 
       expect(worker.pty).toBeNull();
       expect(onExitFired).toBe(true);
+    });
+  });
+
+  describe('exit suffix on the typed agent command (Issue #2571)', () => {
+    let infoSpy: ReturnType<typeof spyOn<typeof rootLogger, 'info'>>;
+
+    beforeEach(() => {
+      infoSpy = spyOn(rootLogger, 'info');
+    });
+
+    afterEach(() => {
+      infoSpy.mockRestore();
+    });
+
+    const unchangedLines = () =>
+      infoSpy.mock.calls.filter(
+        (call) => call[1] === 'Agent command is not a plain single line; the terminal stays open after the agent ends',
+      );
+
+    async function typedLineFor(commandTemplate: string) {
+      const agent = await agentManager.registerAgent({ name: `Typed ${commandTemplate}`, commandTemplate });
+      const worker = createTestAgentWorker('agent-typed-line');
+      await workerManager.activateAgentWorkerPty(worker, { ...defaultAgentActivationParams, agentId: agent.id });
+      return ptyFactory.instances.at(-1)!.writtenData.find((d) => d.endsWith('\r'));
+    }
+
+    it('types a plain command followed by exit and logs no line', async () => {
+      expect(await typedLineFor('my-agent --flag')).toBe('my-agent --flag; exit\r');
+      expect(unchangedLines()).toHaveLength(0);
+    });
+
+    it.each(['my-agent;', 'my-agent &', "my-agent '#1'", 'my-agent |', 'my-agent \\'])(
+      'types %s byte for byte and logs one line without the command text',
+      async (commandTemplate) => {
+        expect(await typedLineFor(commandTemplate)).toBe(`${commandTemplate}\r`);
+        expect(unchangedLines()).toHaveLength(1);
+        expect(unchangedLines()[0][0]).toEqual({ workerId: 'agent-typed-line', sessionId: defaultAgentActivationParams.sessionId });
+      },
+    );
+  });
+
+  describe('agent_worker_exited line (Issue #2571)', () => {
+    let warnSpy: ReturnType<typeof spyOn<typeof rootLogger, 'warn'>>;
+
+    beforeEach(() => {
+      warnSpy = spyOn(rootLogger, 'warn');
+    });
+
+    afterEach(() => {
+      warnSpy.mockRestore();
+    });
+
+    const exitLines = () => warnSpy.mock.calls.filter((call) => call[1] === 'Agent worker exited');
+
+    async function activateAgent() {
+      const worker = createTestAgentWorker();
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+      return { worker, pty: ptyFactory.instances[ptyFactory.instances.length - 1]! };
+    }
+
+    it('logs exactly one warn line with fixed fields when the agent PTY ends unexpectedly', async () => {
+      const { worker, pty } = await activateAgent();
+
+      await pty.simulateExit(137, 'SIGKILL');
+
+      expect(exitLines()).toHaveLength(1);
+      // toEqual: no path, title or command may travel with the line.
+      expect(exitLines()[0]![0] as unknown).toEqual({
+        event: 'agent_worker_exited',
+        sessionId: defaultAgentActivationParams.sessionId,
+        workerId: worker.id,
+        agentId: CLAUDE_CODE_AGENT_ID,
+        exitCode: 137,
+        signal: 'SIGKILL',
+      });
+    });
+
+    it('logs no line for a managed kill', async () => {
+      const { worker, pty } = await activateAgent();
+
+      await workerManager.killWorker(worker, defaultAgentActivationParams.sessionId);
+
+      expect(pty.killed).toBe(true);
+      expect(exitLines()).toHaveLength(0);
+    });
+
+    it('logs no line when the PTY ends during server shutdown', async () => {
+      const { worker, pty } = await activateAgent();
+
+      workerManager.markServerShuttingDown();
+      await pty.simulateExit(0);
+
+      expect(worker.pty).toBeNull();
+      expect(exitLines()).toHaveLength(0);
+    });
+
+    it('logs no line for a terminal worker', async () => {
+      const worker = createTestTerminalWorker();
+      await workerManager.activateTerminalWorkerPty(worker, defaultTerminalActivationParams);
+
+      await ptyFactory.instances[ptyFactory.instances.length - 1]!.simulateExit(1);
+
+      expect(worker.pty).toBeNull();
+      expect(exitLines()).toHaveLength(0);
     });
   });
 
@@ -1773,6 +2009,7 @@ describe('WorkerManager', () => {
           const commands: string[] = [];
           const gated = gatedCwdCheck();
           let calls = 0;
+          let restarting = false;
           const userMode = new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' });
           const wm = new WorkerManager(
             userMode,
@@ -1793,6 +2030,8 @@ describe('WorkerManager', () => {
               if (++calls === 1) await gated.fn(...args);
             },
             seams.refusal,
+            undefined,
+            () => restarting,
           );
           const agent = () =>
             wm.initializeAgentWorker({
@@ -1803,29 +2042,37 @@ describe('WorkerManager', () => {
             });
           const params = {
             ...defaultAgentActivationParams,
+            session: buildInternalQuickSession(),
             sessionId: 'superseded-session',
             createdByUserId: 'creator-id',
             initialPrompt: 'hello world',
           };
-          return { wm, registry, minted, commands, gated, agent, params };
+          const restartInFlight = (value: boolean) => {
+            restarting = value;
+          };
+          /** The params of an attach of `worker`, which the session holds. */
+          const attachOf = (worker: InternalAgentWorker) => {
+            params.session.workers.set(worker.id, worker);
+            return { ...params, revived: true };
+          };
+          return { wm, registry, minted, commands, gated, agent, params, restartInFlight, attachOf };
         }
 
         it("revokes only its own token, deletes no file and warns once, leaving the restart's", async () => {
           process.env.AUTH_MODE = 'multi-user';
-          const { wm, registry, minted, commands, gated, agent, params } = build();
+          const { wm, registry, minted, commands, gated, agent, params, restartInFlight, attachOf } = build();
           const attached = agent();
           const restarted = agent();
-          let superseded = false;
           const warn = spyOn(rootLogger, 'warn');
           try {
-            const attach = wm.activateAgentWorkerPty(attached, { ...params, isSuperseded: () => superseded });
+            const attach = wm.activateAgentWorkerPty(attached, attachOf(attached));
             const outcome = attach.then(
               () => 'spawned',
               (err: Error) => err.name,
             );
             await gated.untilReached();
             await wm.activateAgentWorkerPty(restarted, params);
-            superseded = true;
+            restartInFlight(true);
             const spawns = ptyFactory.spawn.mock.calls.length;
             const commandsBefore = commands.length;
 
@@ -1856,7 +2103,7 @@ describe('WorkerManager', () => {
           const gate = new Promise<number>((resolve) => {
             failWrite = () => resolve(1);
           });
-          const { wm, registry, minted, commands, gated, agent, params } = build({
+          const { wm, registry, minted, commands, gated, agent, params, restartInFlight, attachOf } = build({
             writeExit: async (nth) => {
               if (nth !== 1) return 0;
               writeReached = true;
@@ -1864,19 +2111,18 @@ describe('WorkerManager', () => {
             },
           });
           gated.release();
-          let superseded = false;
           const warn = spyOn(rootLogger, 'warn');
           const error = spyOn(rootLogger, 'error');
           try {
             const attached = agent();
-            const outcome = wm.activateAgentWorkerPty(attached, { ...params, isSuperseded: () => superseded }).then(
+            const outcome = wm.activateAgentWorkerPty(attached, attachOf(attached)).then(
               () => 'spawned',
               (err: Error) => err.name,
             );
             for (let i = 0; i < 400 && !writeReached; i++) await new Promise((resolve) => setTimeout(resolve, 5));
             expect(writeReached).toBe(true);
             await wm.activateAgentWorkerPty(agent(), params);
-            superseded = true;
+            restartInFlight(true);
             const commandsBefore = commands.length;
 
             failWrite();
@@ -1941,7 +2187,7 @@ describe('WorkerManager', () => {
             await expectNextActivationStartsAnew(built, worker);
           });
 
-          for (const [when, refusal, isSuperseded, name] of [
+          for (const [when, refusal, restartOvertook, name] of [
             ['a restart overtook the attach', null, true, 'ActivationSupersededError'],
             ['a deletion began', new SessionDeletingError('superseded-session'), false, 'SessionDeletingError'],
           ] as const) {
@@ -1952,8 +2198,9 @@ describe('WorkerManager', () => {
               const worker = built.agent();
               worker.sdkSessionId = FRESH_START_SDK_SESSION_ID;
 
+              built.restartInFlight(restartOvertook);
               const outcome = await built.wm
-                .activateAgentWorkerPty(worker, { ...resume(built.params), isSuperseded: () => isSuperseded })
+                .activateAgentWorkerPty(worker, resume(built.attachOf(worker)))
                 .then(
                   () => 'spawned',
                   (err: Error) => err.name,
@@ -1962,6 +2209,7 @@ describe('WorkerManager', () => {
               expect(outcome).toBe(name);
               expect(worker.sdkSessionId).toBe(FRESH_START_SDK_SESSION_ID);
               pending = null;
+              built.restartInFlight(false);
               await expectNextActivationStartsAnew(built, worker);
             });
           }
@@ -2028,11 +2276,17 @@ describe('WorkerManager', () => {
         });
 
         it('spawns no terminal worker either', async () => {
-          const { wm, gated } = build();
+          const { wm, gated, params, restartInFlight } = build();
           const worker = wm.initializeTerminalWorker({ id: 'superseded-terminal', name: 'T', createdAt: new Date().toISOString() });
+          params.session.workers.set(worker.id, worker);
+          restartInFlight(true);
           const spawns = ptyFactory.spawn.mock.calls.length;
 
-          const attach = wm.activateTerminalWorkerPty(worker, { ...defaultTerminalActivationParams, isSuperseded: () => true });
+          const attach = wm.activateTerminalWorkerPty(worker, {
+            ...defaultTerminalActivationParams,
+            session: params.session,
+            revived: true,
+          });
           const outcome = attach.then(
               () => 'spawned',
               (err: Error) => err.name,
@@ -2045,9 +2299,9 @@ describe('WorkerManager', () => {
         });
 
         it('spawns as usual when nothing overtook it', async () => {
-          const { wm, gated, agent, params } = build();
+          const { wm, gated, agent, attachOf } = build();
           const worker = agent();
-          const activation = wm.activateAgentWorkerPty(worker, { ...params, isSuperseded: () => false });
+          const activation = wm.activateAgentWorkerPty(worker, attachOf(worker));
           await gated.untilReached();
 
           gated.release();
@@ -2114,7 +2368,8 @@ describe('WorkerManager', () => {
 
         expect(await outcome).toBeInstanceOf(SessionDeletingError);
         // The refusal sees the session the caller captured (compared by identity by the owner of the registry).
-        expect(refusalCalls).toEqual([['recheck-agent-session', testSession]]);
+        // Asked before the prompt file write, the token mint and write, and the spawn.
+        expect(refusalCalls).toEqual(Array(3).fill(['recheck-agent-session', testSession]));
         expect(ptyFactory.spawn.mock.calls.length).toBe(spawnCallsBefore);
         expect(worker.pty).toBeNull();
         expect(revokeByWorker).toHaveBeenCalledWith(worker.id);
@@ -2662,6 +2917,44 @@ describe('WorkerManager', () => {
     });
   });
 
+  describe('the screen model of an agent terminal', () => {
+    async function activated() {
+      const worker = createTestAgentWorker();
+      await workerManager.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+      return { worker, detector: worker.activityDetector! };
+    }
+
+    it('is made at the size of the terminal and follows a resize', async () => {
+      const { worker, detector } = await activated();
+      const terminal = detector['screen']!['terminal']!;
+      expect([terminal.cols, terminal.rows]).toEqual([120, 30]);
+      const resize = spyOn(detector, 'resize');
+
+      workerManager.resize(worker, 90, 40);
+
+      expect(resize).toHaveBeenCalledWith(90, 40);
+    });
+
+    it('is disposed when the terminal exits', async () => {
+      const { detector } = await activated();
+
+      await ptyFactory.instances[0].simulateExit(0);
+
+      expect(detector['screen']).toBeNull();
+    });
+
+    it('is disposed when the worker is killed', async () => {
+      const { worker, detector } = await activated();
+      expect(detector['screen']).not.toBeNull();
+
+      const killed = workerManager.killWorker(worker, 'session-1');
+      await ptyFactory.instances[0].simulateExit(0);
+      await killed;
+
+      expect(detector['screen']).toBeNull();
+    });
+  });
+
   // ========== PTY Exit Handling ==========
 
   describe('PTY exit handling', () => {
@@ -2718,7 +3011,8 @@ describe('WorkerManager', () => {
       const mockPty = ptyFactory.instances[0];
       mockPty.simulateExit(0);
 
-      expect(globalExitCallback).toHaveBeenCalledWith('sess-exit', 'term-exit', 'unexpected');
+      // No agent exit details for a terminal worker.
+      expect(globalExitCallback).toHaveBeenCalledWith('sess-exit', 'term-exit', 'unexpected', undefined);
     });
 
     it('should fire global worker exit callback', async () => {
@@ -3860,6 +4154,49 @@ describe('WorkerManager', () => {
       homeDir: `/home/${username}`,
     });
 
+    it.each([
+      ['exits', async (_wm: WorkerManager, _worker: InternalAgentWorker) => {
+        await ptyFactory.instances[0].simulateExit(1);
+      }],
+      ['is killed', async (wm: WorkerManager, worker: InternalAgentWorker) => {
+        const killed = wm.killWorker(worker, 'session-1');
+        await ptyFactory.instances[0].simulateExit(0);
+        await killed;
+      }],
+    ])('cleans up when an activity callback throws as an asking agent %s', async (_name, end) => {
+      const registry = createFakeMcpTokenRegistry();
+      const { fake: runAsUserImpl, rmCalls } = createCommandDiscriminatingRunAsUser();
+      const wm = buildManagerWithSeams({ mcpTokenRegistry: registry, runAsUserImpl });
+      const worker = createTestAgentWorker();
+      await wm.activateAgentWorkerPty(worker, defaultAgentActivationParams);
+      ptyFactory.instances[0].simulateData('❯ 1. Yes');
+      for (let i = 0; i < 400 && worker.activityState !== 'asking'; i++) await Bun.sleep(5);
+      expect(worker.activityState).toBe('asking');
+      worker.mcpToken = { filePath: '/test/token-file', username: 'testuser' };
+      worker.promptFile = { filePath: '/test/prompt-file', username: 'testuser' };
+      const exitCallback = mock(() => {});
+      wm.setGlobalPtyExitCallback(exitCallback);
+      wm.setGlobalActivityCallback(() => {
+        throw new Error('listener failed');
+      });
+      const errorSpy = spyOn(rootLogger, 'error');
+      try {
+        await end(wm, worker);
+        for (let i = 0; i < 400 && rmCalls.length < 2; i++) await Bun.sleep(5);
+
+        expect(errorSpy.mock.calls.map((call) => String(call[1]))).toContain(
+          'Activity state callback failed as the agent process ended',
+        );
+        expect(exitCallback).toHaveBeenCalledTimes(1);
+        expect(registry.revokedWorkerIds).toContain(worker.id);
+        expect(rmCalls).toHaveLength(2);
+        expect(worker.mcpToken).toBeNull();
+        expect(worker.promptFile).toBeNull();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
     it('multi-user + valid createdByUserId + successful write: injects AGENT_CONSOLE_MCP_TOKEN_FILE, mints correct identity, and never leaks the raw token into argv/env', async () => {
       process.env.AUTH_MODE = 'multi-user';
       const registry = createFakeMcpTokenRegistry();
@@ -3913,6 +4250,66 @@ describe('WorkerManager', () => {
       expect(argv).toBeDefined();
       expect(argv!.join(' ')).not.toContain('fake-mcp-token-value');
     });
+
+    it.each([
+      ['another OS user (elevated path)', 'alice'],
+      ['the server process user (direct path)', os.userInfo().username],
+    ])(
+      'keeps the new token and prompt files when %s activates again while the exit deletion is held back (Issue #2571)',
+      async (_label, username) => {
+        process.env.AUTH_MODE = 'multi-user';
+        // The files on disk, as the fake commands leave them.
+        const files = new Set<string>();
+        const deletions: RunAsUserOpts[] = [];
+        let releaseDeletions!: () => void;
+        const released = new Promise<void>((resolve) => { releaseDeletions = resolve; });
+        const runAsUserImpl: typeof runAsUser = async (callOpts) => {
+          const filePath = /'([^']+\.(?:token|prompt))'/.exec(callOpts.command)![1];
+          if (callOpts.command.includes('cat >')) {
+            files.add(filePath);
+          } else {
+            deletions.push(callOpts);
+            await released;
+            files.delete(filePath);
+          }
+          return { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+        };
+        const wm = buildManagerWithSeams({
+          mcpTokenRegistry: createFakeMcpTokenRegistry(),
+          lookupOsUserFn: defaultLookupOsUserFn,
+          runAsUserImpl,
+        });
+        const params = {
+          ...defaultAgentActivationParams,
+          username,
+          createdByUserId: 'user-uuid-1',
+          initialPrompt: 'do the task',
+        };
+        // As a restart does: a new worker object with the same id.
+        const newWorker = () =>
+          wm.initializeAgentWorker({
+            id: 'mcp-agent-reopen',
+            name: 'Agent',
+            createdAt: new Date().toISOString(),
+            agentId: CLAUDE_CODE_AGENT_ID,
+          });
+
+        await wm.activateAgentWorkerPty(newWorker(), params);
+        expect(files.size).toBe(2);
+        await ptyFactory.instances.at(-1)!.simulateExit(0);
+
+        const second = newWorker();
+        const activation = wm.activateAgentWorkerPty(second, params);
+        await Bun.sleep(20);
+        releaseDeletions();
+        await activation;
+        await Bun.sleep(1);
+
+        expect([...files].sort()).toEqual([second.mcpToken!.filePath, second.promptFile!.filePath].sort());
+        // What bounds the wait: each deletion has a timeout.
+        expect(deletions.map((call) => call.timeoutMs)).toEqual([30_000, 30_000]);
+      },
+    );
 
     it('single-user mode: does not mint a token or inject the env var (polarity: fails if the AUTH_MODE gate is removed)', async () => {
       delete process.env.AUTH_MODE;

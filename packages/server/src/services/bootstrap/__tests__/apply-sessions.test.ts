@@ -21,6 +21,7 @@ import type { TimerRecord, TimerRepository } from '../../../repositories/timer-r
 import { MAX_TIMERS_PER_SESSION, TimerManager } from '../../timer-manager.js';
 import type { BootstrapHandoff } from '../apply.js';
 import {
+  applyTimer,
   runBootstrapSessions,
   type BootstrapCreateSessionInput,
   type BootstrapSessionDeps,
@@ -49,10 +50,14 @@ interface FakeSession {
   branch: string;
   live: boolean;
   workers: Array<{ id: string; type: string }>;
+  parentSessionId?: string;
+  parentWorkerId?: string;
 }
 
 /** The part of the server the pass touches: sessions that exist, branches that exist, what gets created. */
 class FakeWorld {
+  /** Workers whose current activation attached the session's initial prompt. */
+  attachedInitialPrompts = new Set<string>();
   sessions = new Map<string, FakeSession>();
   branches = new Set<string>();
   created: BootstrapCreateSessionInput[] = [];
@@ -68,10 +73,19 @@ class FakeWorld {
   /** Workers a newly created session gets; the default is one agent worker. */
   newSessionWorkers: Array<{ type: string }> = [{ type: 'agent' }];
   private counter = 0;
+  /** What was done to sessions, in order: `link:`, `message:`, `restart:` and the session id. */
+  events: string[] = [];
+  messages: Array<{ fromSessionId: string; toSessionId: string; toWorkerId: string; content: string }> = [];
+  messageResult: 'sent' | 'paused' | 'refused' | 'throw' = 'sent';
+  /** Session ids whose existence cannot be read. */
+  failExistsFor = new Set<string>();
+  failLinkWrite = false;
+  /** Called inside the message step, so a test can look at what is stored at that moment. */
+  onMessage: ((toSessionId: string) => void) | null = null;
   /** Every restart notice, in order. */
   notices: Array<{ sessionId: string; workerId: string; sessionKey: string; prompt: string }> = [];
   /** `refused`: `ok: false`; `throw`; `queued` and `deferred`: recorded, to be delivered later. */
-  noticeResult: 'sent' | 'queued' | 'deferred' | 'refused' | 'throw' = 'sent';
+  noticeResult: 'sent' | 'queued' | 'paused' | 'held' | 'refused' | 'throw' = 'sent';
   /** Sessions whose notice throws, whatever `noticeResult` says. */
   failNoticeFor = new Set<string>();
   /** Called inside the notice step, so a test can look at what exists at that moment. */
@@ -102,9 +116,24 @@ class FakeWorld {
         },
       },
       sessions: {
-        sessionExists: async (id) => this.sessions.has(id),
+        sessionExists: async (id) => {
+          if (this.failExistsFor.has(id)) throw new TypeError('store unavailable');
+          return this.sessions.has(id);
+        },
+        findSession: async (id) => {
+          const s = this.sessions.get(id);
+          return s === undefined ? undefined : ({ ...s, type: 'worktree', worktreeId: s.branch } as never);
+        },
+        setParentLink: async (id, link) => {
+          const s = this.sessions.get(id);
+          if (s === undefined || this.failLinkWrite) return false;
+          Object.assign(s, link);
+          this.events.push(`link:${id}`);
+          return true;
+        },
         findIdsByBranch: async (repositoryId, branch) =>
           [...this.sessions.values()].filter((s) => s.repositoryId === repositoryId && s.branch === branch).map((s) => s.id),
+        initialPromptAttached: (_sessionId, workerId) => this.attachedInitialPrompts.has(workerId),
         activateEmbeddedAgentWorker: async (sessionId, workerId) => {
           this.activations.push({ sessionId, workerId });
           if (this.failActivation) throw new Error('ACTIVATION-ERROR-TEXT');
@@ -114,16 +143,25 @@ class FakeWorld {
           return s !== undefined && s.live ? ({ id: s.id, workers: s.workers } as never) : undefined;
         },
       },
+      sendSessionMessage: async ({ from, toSessionId, toWorkerId, content }) => {
+        this.events.push(`message:${toSessionId}`);
+        this.messages.push({ fromSessionId: from.id, toSessionId, toWorkerId, content });
+        this.onMessage?.(toSessionId);
+        if (this.messageResult === 'throw') throw new TypeError(`cannot send ${content}`);
+        if (this.messageResult === 'refused') return { ok: false, error: 'refused', reason: 'pty-inactive' };
+        return this.messageResult === 'sent' ? { ok: true } : { ok: true, deferred: 'paused' };
+      },
       notices: {
         deliverRestartNotice: async (sessionId, workerId, sessionKey, prompt) => {
           this.notices.push({ sessionId, workerId, sessionKey, prompt });
+          this.events.push(`restart:${sessionId}`);
           this.onNotice?.();
           if (this.noticeResult === 'throw' || this.failNoticeFor.has(sessionId)) {
             throw new TypeError(`cannot notify about ${prompt}`);
           }
-          if (this.noticeResult === 'refused') return { ok: false };
+          if (this.noticeResult === 'refused') return { ok: false, error: 'refused', reason: 'pty-inactive' };
           if (this.noticeResult === 'queued') return { ok: true, queued: true };
-          return this.noticeResult === 'deferred' ? { ok: true, deferred: true } : { ok: true };
+          return this.noticeResult === 'sent' ? { ok: true } : { ok: true, deferred: this.noticeResult };
         },
       },
       branchExists: async (_repoPath, branch) => this.branches.has(branch),
@@ -148,6 +186,9 @@ class FakeWorld {
           branch: input.branch,
           live: true,
           workers: this.newSessionWorkers.map((w, i) => ({ id: `${id}-w${i}`, type: w.type })),
+          ...(input.parent !== undefined
+            ? { parentSessionId: input.parent.sessionId, parentWorkerId: input.parent.workerId }
+            : {}),
         });
         this.branches.add(input.branch);
         return { ok: true, sessionId: id };
@@ -270,13 +311,14 @@ describe('runBootstrapSessions', () => {
     opts: { dryRun?: boolean; multiUser?: boolean; repository?: { decision: 'exists' | 'create' | 'failed'; resourceId?: string } } = {},
   ) {
     logs = [];
-    await runBootstrapSessions({
+    const managed = await runBootstrapSessions({
       handoff: await handoffFor(sessions, opts),
       multiUser: opts.multiUser ?? false,
       deps: world.deps(bindings, timers),
       logger,
     });
     allLogs.push(...logs);
+    return managed;
   }
 
   const lines = (msg: string) => logs.filter((l) => l.msg === msg);
@@ -296,6 +338,24 @@ describe('runBootstrapSessions', () => {
   afterEach(async () => {
     timers.disposeAll();
     await db.destroy();
+  });
+
+  describe('the timer step on its own', () => {
+    it('applyTimer under a dry run says a missing timer would be created, and creates and binds nothing', async () => {
+      const live = world.addSession({ id: 'by-hand', branch: 'ops/watch' });
+
+      const outcome = await applyTimer(
+        { key: 'watch' },
+        { decision: 'exists', resourceId: live.id },
+        { key: 'tick', intervalSeconds: 60, action: ACTION },
+        { deps: world.deps(bindings, timers), dryRun: true, logger },
+      );
+
+      expect(outcome).toMatchObject({ kind: 'timer', key: 'watch/tick', decision: 'create' });
+      expect(timers.listTimers(live.id)).toEqual([]);
+      expect(store.saveStarted).toBe(0);
+      expect(await bindingOf('timer', 'watch/tick')).toBeNull();
+    });
   });
 
   describe('sessions', () => {
@@ -946,6 +1006,275 @@ describe('runBootstrapSessions', () => {
     });
   });
 
+  describe('a child of a parent that was created again', () => {
+    const MESSAGE =
+      'Sent by the server: your parent session was created again. Report to the session named in the reply instructions of this message from now on.';
+    const child = (key: string, over: SessionYaml = {}): SessionYaml => ({ key, branch: `ops/${key}`, ...over });
+    const config = (...children: SessionYaml[]) => [session({ children })];
+    const bound = async (key: string) => (await bindingOf('session', key))!.resourceId;
+    const stored = (id: string) => world.sessions.get(id)!;
+
+    /** First start makes everything; then the parent session is deleted (its binding and branch stay). */
+    async function startThenDeleteParent(sessions: SessionYaml[]): Promise<string> {
+      await run(sessions);
+      const oldParent = await bound('watch');
+      world.sessions.delete(oldParent);
+      world.events = [];
+      world.messages = [];
+      return oldParent;
+    }
+
+    it('parent exists: no link write and no message', async () => {
+      await run(config(child('helper')));
+      world.events = [];
+
+      await run(config(child('helper')));
+
+      expect(world.events).toEqual([]);
+      expect(entryLine('Bootstrap: exists', 'helper')?.obj).not.toHaveProperty('parentLinkUpdated');
+    });
+
+    it('parent recreated with no children: no link write and no message', async () => {
+      await startThenDeleteParent([session()]);
+
+      await run([session()]);
+
+      expect(entryLine('Bootstrap: recreated', 'watch')).toBeDefined();
+      expect(world.events).toEqual([]);
+    });
+
+    it('one child exists: its link names the new parent and its worker, then it is told once', async () => {
+      const oldParent = await startThenDeleteParent(config(child('helper')));
+      const childId = await bound('helper');
+      let linkWhenTold: string | undefined;
+      world.onMessage = (id) => void (linkWhenTold = stored(id).parentSessionId);
+
+      await run(config(child('helper')));
+
+      const newParent = await bound('watch');
+      expect(newParent).not.toBe(oldParent);
+      expect(stored(childId)).toMatchObject({ parentSessionId: newParent, parentWorkerId: `${newParent}-w0` });
+      expect(world.messages).toEqual([
+        { fromSessionId: newParent, toSessionId: childId, toWorkerId: `${childId}-w0`, content: MESSAGE },
+      ]);
+      expect(linkWhenTold).toBe(newParent);
+      expect(entryLine('Bootstrap: exists', 'helper')?.obj).toMatchObject({
+        parentLinkUpdated: true,
+        previousParentSessionId: oldParent,
+        parentSessionId: newParent,
+      });
+      expect(JSON.stringify(allLogs)).not.toContain(MESSAGE);
+    });
+
+    it('two children, one exists and one recreated: only the one that existed is re-linked and told', async () => {
+      const sessions = config(child('helper'), child('other'));
+      await startThenDeleteParent(sessions);
+      const helper = await bound('helper');
+      world.sessions.delete(await bound('other'));
+
+      await run(sessions);
+
+      const newParent = await bound('watch');
+      const other = await bound('other');
+      expect(world.messages.map((m) => m.toSessionId)).toEqual([helper]);
+      expect(world.events.filter((e) => e.startsWith('link:'))).toEqual([`link:${helper}`]);
+      expect(stored(other).parentSessionId).toBe(newParent);
+      expect(entryLine('Bootstrap: recreated', 'other')?.obj).not.toHaveProperty('parentLinkUpdated');
+    });
+
+    it('a paused child: the link is updated and the message goes to it for its resume', async () => {
+      await startThenDeleteParent(config(child('helper')));
+      const helper = await bound('helper');
+      stored(helper).live = false;
+      world.messageResult = 'paused';
+
+      await run(config(child('helper')));
+
+      expect(stored(helper).parentSessionId).toBe(await bound('watch'));
+      expect(world.messages.map((m) => m.toSessionId)).toEqual([helper]);
+      expect(entryLine('Bootstrap: exists', 'helper')?.obj).not.toHaveProperty('parentMessageFailed');
+    });
+
+    it('a child whose session is gone and cannot be recreated is skipped, the other child proceeds', async () => {
+      const sessions = config(child('broken'), child('helper'));
+      await startThenDeleteParent(sessions);
+      world.sessions.delete(await bound('broken'));
+      world.worktrees.set('ops/broken', { path: '/srv/wt', blocked: true });
+      const helper = await bound('helper');
+
+      await run(sessions);
+
+      expect(entryLine('Bootstrap: entry failed', 'broken')).toBeDefined();
+      expect(world.messages.map((m) => m.toSessionId)).toEqual([helper]);
+    });
+
+    it('dry run: a parent with no agent worker is reported as the real run would report it', async () => {
+      const oldParent = await startThenDeleteParent(config(child('helper')));
+      const helper = await bound('helper');
+      // Another session already on the parent's branch: the pass would adopt it, and it has no agent worker.
+      world.addSession({ id: 'other-parent', branch: stored(helper).branch.replace('helper', 'watch'), workers: [] });
+      world.events = [];
+
+      await run(config(child('helper')), { dryRun: true });
+
+      const line = entryLine('Bootstrap: exists', 'helper')!;
+      expect(line.obj).toMatchObject({ parentLinkFailed: true });
+      expect(line.obj).not.toHaveProperty('parentLinkWouldChange');
+      expect(stored(helper).parentSessionId).toBe(oldParent);
+      expect(world.events).toEqual([]);
+    });
+
+    it('dry run: nothing is written or sent and the report says the link would change', async () => {
+      const oldParent = await startThenDeleteParent(config(child('helper')));
+      const helper = await bound('helper');
+
+      await run(config(child('helper')), { dryRun: true });
+
+      expect(world.events).toEqual([]);
+      expect(stored(helper).parentSessionId).toBe(oldParent);
+      const line = entryLine('Bootstrap: exists', 'helper')!;
+      expect(line.obj).toMatchObject({ parentLinkWouldChange: true, previousParentSessionId: oldParent });
+      expect(line.obj).not.toHaveProperty('parentSessionId');
+      expect(line.obj).not.toHaveProperty('parentLinkUpdated');
+    });
+
+    it('a hand-made child of the old parent is not touched', async () => {
+      const oldParent = await startThenDeleteParent(config(child('helper')));
+      world.addSession({ id: 'by-hand', branch: 'mine', parentSessionId: oldParent });
+
+      await run(config(child('helper')));
+
+      expect(stored('by-hand').parentSessionId).toBe(oldParent);
+      expect(world.messages.map((m) => m.toSessionId)).not.toContain('by-hand');
+    });
+
+    it('a parent adopted under a changed id: the child is re-linked and told', async () => {
+      const oldParent = await startThenDeleteParent(config(child('helper')));
+      world.addSession({ id: 'adopted-parent', branch: 'ops/watch' });
+      const helper = await bound('helper');
+
+      await run(config(child('helper')));
+
+      expect(entryLine('Bootstrap: adopted', 'watch')).toBeDefined();
+      expect(stored(helper).parentSessionId).toBe('adopted-parent');
+      expect(entryLine('Bootstrap: exists', 'helper')?.obj.previousParentSessionId).toBe(oldParent);
+      expect(world.messages.map((m) => m.fromSessionId)).toEqual(['adopted-parent']);
+    });
+
+    it('an adopted child that names a deleted parent is re-linked and told', async () => {
+      await run([session()]);
+      const parent = await bound('watch');
+      world.addSession({ id: 'adopted-child', branch: 'ops/helper', parentSessionId: 'deleted-session' });
+
+      await run(config(child('helper')));
+
+      expect(stored('adopted-child').parentSessionId).toBe(parent);
+      expect(world.messages.map((m) => m.toSessionId)).toEqual(['adopted-child']);
+    });
+
+    it('a start that stopped before the re-link heals on the next one: the parent exists, the child names a deleted session', async () => {
+      await run(config(child('helper')));
+      const parent = await bound('watch');
+      const helper = await bound('helper');
+      stored(helper).parentSessionId = 'deleted-session';
+      world.events = [];
+
+      await run(config(child('helper')));
+
+      expect(entryLine('Bootstrap: exists', 'watch')).toBeDefined();
+      expect(stored(helper).parentSessionId).toBe(parent);
+      expect(world.messages.map((m) => m.toSessionId)).toEqual([helper]);
+    });
+
+    it('a child linked to another session that still exists, or to none, is left alone', async () => {
+      const sessions = config(child('helper'), child('other'));
+      await run(sessions);
+      // Paused: it is in the store and not running.
+      world.addSession({ id: 'someone-else', branch: 'x', live: false });
+      stored(await bound('helper')).parentSessionId = 'someone-else';
+      stored(await bound('other')).parentSessionId = undefined;
+      world.events = [];
+
+      await run(sessions);
+
+      expect(world.events).toEqual([]);
+      expect(stored(await bound('helper')).parentSessionId).toBe('someone-else');
+    });
+
+    it('a linked session that cannot be read is not taken for gone: no write, no message', async () => {
+      await run(config(child('helper')));
+      const helper = await bound('helper');
+      stored(helper).parentSessionId = 'unreadable-session';
+      world.failExistsFor.add('unreadable-session');
+      world.events = [];
+
+      await run(config(child('helper')));
+
+      expect(world.events).toEqual([]);
+      expect(stored(helper).parentSessionId).toBe('unreadable-session');
+      expect(entryLine('Bootstrap: exists', 'helper')?.obj.parentLinkFailed).toBe(true);
+    });
+
+    it('a link that could not be written: no message, and the next start tries again', async () => {
+      await startThenDeleteParent(config(child('helper')));
+      world.failLinkWrite = true;
+
+      await run(config(child('helper')));
+
+      expect(world.messages).toEqual([]);
+      expect(entryLine('Bootstrap: exists', 'helper')?.obj.parentLinkFailed).toBe(true);
+
+      world.failLinkWrite = false;
+      await run(config(child('helper')));
+
+      expect(world.messages).toHaveLength(1);
+    });
+
+    it('a parent without an agent worker: nothing is written or sent', async () => {
+      const oldParent = await startThenDeleteParent(config(child('helper')));
+      world.addSession({ id: 'adopted-parent', branch: 'ops/watch', workers: [] });
+      const helper = await bound('helper');
+
+      await run(config(child('helper')));
+
+      expect(stored(helper).parentSessionId).toBe(oldParent);
+      expect(world.messages).toEqual([]);
+      expect(entryLine('Bootstrap: exists', 'helper')?.obj.parentLinkFailed).toBe(true);
+    });
+
+    for (const failure of ['refused', 'throw'] as const) {
+      it(`a message that is ${failure === 'throw' ? 'thrown on' : 'refused'}: one warn line, a flag, the link stays and the restart prompt is still sent`, async () => {
+        const sessions = config(child('helper', { prompts: { onRestart: RESTART } }));
+        await startThenDeleteParent(sessions);
+        const helper = await bound('helper');
+        world.messageResult = failure;
+
+        await run(sessions);
+
+        const newParent = await bound('watch');
+        expect(stored(helper).parentSessionId).toBe(newParent);
+        expect(lines('Bootstrap: parent message not sent')).toHaveLength(1);
+        expect(lines('Bootstrap: parent message not sent')[0]?.level).toBe('warn');
+        expect(entryLine('Bootstrap: exists', 'helper')?.obj).toMatchObject({
+          parentLinkUpdated: true,
+          parentMessageFailed: true,
+          restartPromptSent: true,
+        });
+        expect(JSON.stringify(allLogs)).not.toContain(MESSAGE);
+      });
+    }
+
+    it('order: the link, then the message, then the restart prompt', async () => {
+      const sessions = config(child('helper', { prompts: { onRestart: RESTART } }));
+      await startThenDeleteParent(sessions);
+      const helper = await bound('helper');
+
+      await run(sessions);
+
+      expect(world.events).toEqual([`link:${helper}`, `message:${helper}`, `restart:${helper}`]);
+    });
+  });
+
   describe('timers', () => {
     const withTimer = (over: SessionYaml = {}) =>
       session({ timers: [{ key: 'hourly', intervalSeconds: 3600, action: ACTION, ...over }] });
@@ -1271,6 +1600,44 @@ describe('runBootstrapSessions', () => {
       expect(world.orchestratorMarks).toEqual([]);
     });
 
+    it('is skipped when this start delivered the initial prompt to that worker', async () => {
+      await bound('watch', { workers: [{ id: 'agent', type: 'agent' }] });
+      world.attachedInitialPrompts.add('agent');
+
+      await run([session(WITH_PROMPT)]);
+
+      expectNothingSent();
+      expect(restartFlags()).toEqual({ restartPromptSkipped: true });
+      expect(lines('Bootstrap: restart prompt skipped, this start delivered the initial prompt').map((l) => l.level)).toEqual(['info']);
+    });
+
+    it('the pass hands over the managed sessions with their restart prompts', async () => {
+      await bound();
+
+      expect(await run([session(WITH_PROMPT)])).toEqual([{ key: 'watch', sessionId: 'old-watch', onRestart: RESTART }]);
+      expect(await run([session()])).toEqual([{ key: 'watch', sessionId: 'old-watch' }]);
+    });
+
+    it('the pass hands over a child link it could not write, with the parent it was to name', async () => {
+      const withChild = [session({ children: [{ key: 'helper', branch: 'ops/helper' }] })];
+      await bound();
+      await run(withChild);
+      const helper = (await bindingOf('session', 'helper'))!.resourceId;
+      world.sessions.get(helper)!.parentSessionId = 'gone-parent';
+      world.failLinkWrite = true;
+
+      expect(await run(withChild)).toContainEqual({ key: 'helper', sessionId: helper, unlinkedParentSessionId: 'old-watch' });
+    });
+
+    it('the pass hands over nothing on a dry run or in multi-user mode, also with no sessions listed', async () => {
+      await bound();
+
+      expect(await run([session(WITH_PROMPT)], { dryRun: true })).toBeNull();
+      expect(await run([session(WITH_PROMPT)], { multiUser: true })).toBeNull();
+      expect(await run([], { multiUser: true })).toBeNull();
+      expect(await run([], { dryRun: true })).toBeNull();
+    });
+
     it('an embedded agent session is sent it through the same carrier, without an activation of its own', async () => {
       await bound('watch', { workers: [{ id: 'emb', type: 'embedded-agent' }] });
 
@@ -1280,11 +1647,10 @@ describe('runBootstrapSessions', () => {
       expect(world.activations).toEqual([]);
     });
 
-    // Mutation: returning `restartPromptSent` for a queued or deferred result fails "a notice that is queued is
-    // reported as queued, not sent", "a notice that is deferred is reported as queued, not sent" and, in
+    // Mutation: returning `restartPromptSent` for a stored result fails the cases below and, in
     // bootstrap-config-boundary.test.ts, "a running bound session gets exactly one internal-restart-prompt
     // notification holding the text".
-    it.each(['queued', 'deferred'] as const)('a notice that is %s is reported as queued, not sent', async (result) => {
+    it.each(['queued', 'paused', 'held'] as const)('a notice that is %s is reported as queued, not sent', async (result) => {
       await bound();
       world.noticeResult = result;
 
@@ -1553,13 +1919,21 @@ describe('runBootstrapSessions', () => {
       await bindings.create({ kind: 'session', key: 'watch', resourceId: 'x', now: FIXED_NOW.toISOString() });
       logs = [];
 
-      await runBootstrapSessions({
-        handoff: await handoffFor([session(), session({ key: 'two', branch: 'ops/two' })]),
+      const records = await runBootstrapSessions({
+        handoff: await handoffFor([
+          session({ prompts: { onRestart: RESTART } }),
+          session({ key: 'two', branch: 'ops/two' }),
+        ]),
         multiUser: false,
         deps: flaky,
         logger,
       });
 
+      // The entry that failed has a record all the same: the keeper completes it later.
+      expect(records).toEqual([
+        { key: 'watch', onRestart: RESTART },
+        { key: 'two', sessionId: expect.any(String) },
+      ]);
       expect(entryLine('Bootstrap: entry failed', 'watch')?.obj.reason).toBe('unexpected error (TypeError)');
       expect(JSON.stringify(logs)).not.toContain('secret');
       expect(entryLine('Bootstrap: created', 'two')).toBeDefined();

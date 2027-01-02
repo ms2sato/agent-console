@@ -259,6 +259,7 @@ describe('Client-Server Boundary: mid-run embedded-agent parameter change (agent
     // same `mcpTokenRegistry` the tool's caller-identity guard verifies
     // against, so a token minted here is a real, verifiable identity.
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager: ctx.sessionManager,
       repositoryManager: ctx.repositoryManager,
       agentManager: ctx.agentManager,

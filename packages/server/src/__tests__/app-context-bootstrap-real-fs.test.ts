@@ -11,6 +11,8 @@ import * as path from 'node:path';
 import { createAppContext, createTestContext, shutdownAppContext, type AppContext } from '../app-context.js';
 import { getConfigDir } from '../lib/config.js';
 import { serverConfig } from '../lib/server-config.js';
+import { rootLogger } from '../lib/logger.js';
+import * as applySessions from '../services/bootstrap/apply-sessions.js';
 import { assertRealFs } from './utils/memfs-detection.js';
 import { createScratchGitRepo, type ScratchGitRepo } from './utils/scratch-git.js';
 import { SqliteConditionalWakeupRepository } from '../repositories/sqlite-conditional-wakeup-repository.js';
@@ -78,6 +80,120 @@ describe('bootstrap config call site (createAppContext only)', () => {
     await scratch.cleanup();
     await rm(workDir, { recursive: true, force: true });
   });
+
+  it('makes a session keeper once the session pass has run, and stops it first at shutdown', async () => {
+    Object.assign(serverConfig, { AGENT_CONSOLE_BOOTSTRAP_FILE: configPath, AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: false });
+    const context = await createAppContext({ dbPath: ':memory:' });
+    appContext = context;
+    expect(context.managedSessions?.getKeeper()).toBeNull();
+    const pauseParticipant = spyOn(context.sessionManager, 'registerPauseParticipant');
+    const deletedListener = spyOn(context.sessionManager, 'addSessionDeletedListener');
+
+    await context.startBootstrapSessions?.();
+
+    // A pause and a deletion reach the keeper.
+    expect(pauseParticipant.mock.calls.map((call) => call[0])).toEqual(['managed-session-keeper']);
+    expect(deletedListener).toHaveBeenCalledTimes(1);
+
+    expect(context.managedSessions?.getKeeper()).not.toBeNull();
+    const order: string[] = [];
+    const stop = spyOn(context.managedSessions!, 'stop').mockImplementation(() => void order.push('keeper'));
+    const dispose = context.sessionManager.dispose.bind(context.sessionManager);
+    spyOn(context.sessionManager, 'dispose').mockImplementation(() => {
+      order.push('sessions');
+      dispose();
+    });
+    try {
+      await shutdownAppContext(context);
+      appContext = null;
+    } finally {
+      stop.mockRestore();
+    }
+    expect(order.slice(0, 2)).toEqual(['keeper', 'sessions']);
+  }, BOOT_TIMEOUT_MS);
+
+  it('counts a session of the config as managed once the pass has run, and sends it to the clients again', async () => {
+    await writeFile(configPath, ['sessions:', '  - key: watch', '    repository: app', '    branch: ops/watch', ''].join('\n'), { flag: 'a' });
+    Object.assign(serverConfig, { AGENT_CONSOLE_BOOTSTRAP_FILE: configPath, AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: false });
+    const context = await createAppContext({ dbPath: ':memory:' });
+    appContext = context;
+    // A paused session already bound to the entry: the pass finds it and starts nothing.
+    const { id: repositoryId } = await context.db.selectFrom('repositories').select('id').executeTakeFirstOrThrow();
+    await context.sessionRepository.save(
+      buildPersistedWorktreeSession({
+        id: 'declared-session',
+        repositoryId,
+        worktreeId: 'ops/watch',
+        locationPath: scratch.dir,
+        serverPid: null,
+        pausedAt: '2026-01-01T00:00:00.000Z',
+        workers: [buildPersistedAgentWorker({ id: 'w1' })],
+      }),
+    );
+    await context.db
+      .insertInto('bootstrap_bindings')
+      .values({ kind: 'session', key: 'watch', resource_id: 'declared-session', created_at: '2026-01-01T00:00:00.000Z' })
+      .execute();
+    const sent: Array<{ id: string; managedByConfig?: boolean }> = [];
+    context.sessionManager.setSessionLifecycleCallbacks({
+      onSessionPaused: ({ id, managedByConfig }) => void sent.push({ id, managedByConfig }),
+    });
+    expect(context.isManagedSession('declared-session')).toBe(false);
+
+    await context.startBootstrapSessions?.();
+
+    expect(context.isManagedSession('declared-session')).toBe(true);
+    expect(sent).toEqual([{ id: 'declared-session', managedByConfig: true }]);
+
+    await context.sessionManager.forceDeleteSession('declared-session');
+
+    expect(context.isManagedSession('declared-session')).toBe(false);
+  }, BOOT_TIMEOUT_MS);
+
+  it('starts without a session keeper when what its check needs cannot be built', async () => {
+    Object.assign(serverConfig, { AGENT_CONSOLE_BOOTSTRAP_FILE: configPath, AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: false });
+    const context = await createAppContext({ dbPath: ':memory:' });
+    appContext = context;
+    const pauseParticipant = spyOn(context.sessionManager, 'registerPauseParticipant');
+    const deletedListener = spyOn(context.sessionManager, 'addSessionDeletedListener');
+    const build = spyOn(applySessions, 'bootstrapEntryPlans').mockImplementation(() => {
+      throw new TypeError('cannot build');
+    });
+    const errorSpy = spyOn(rootLogger, 'error');
+    try {
+      await context.startBootstrapSessions?.();
+
+      expect(build).toHaveBeenCalledTimes(1);
+      expect(errorSpy.mock.calls.map((call) => call[0] as unknown)).toEqual([{ errorName: 'TypeError' }]);
+    } finally {
+      build.mockRestore();
+      errorSpy.mockRestore();
+    }
+    expect(context.managedSessions?.getKeeper()).toBeNull();
+    expect(pauseParticipant).not.toHaveBeenCalled();
+    expect(deletedListener).not.toHaveBeenCalled();
+    // The relay is closed: a later exit is not held for a keeper that will never be.
+    context.managedSessions!.relay.push({
+      sessionId: 's1',
+      workerId: 'w1',
+      exit: { typedInitialPrompt: false, exitCode: 1, signal: null, exitedAt: 0, uptimeMs: 0, lastHumanInputAt: null },
+    });
+    expect(context.managedSessions!.relay.heldCount()).toBe(0);
+  }, BOOT_TIMEOUT_MS);
+
+  it.each([
+    ['without a config file', { AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: false }, undefined],
+    ['on a dry run', { AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: true }, 'file'],
+    ['with a rejected file', { AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: false }, 'broken'],
+  ] as const)('makes no session keeper %s', async (_name, settings, file) => {
+    if (file === 'broken') await writeFile(configPath, 'version: [1\n');
+    Object.assign(serverConfig, { ...settings, AGENT_CONSOLE_BOOTSTRAP_FILE: file === undefined ? undefined : configPath });
+
+    appContext = await createAppContext({ dbPath: ':memory:' });
+    await appContext.startBootstrapSessions?.();
+
+    expect(appContext.managedSessions?.getKeeper() ?? null).toBeNull();
+  }, BOOT_TIMEOUT_MS);
 
   it('createAppContext applies the configured file before it returns', async () => {
     Object.assign(serverConfig, { AGENT_CONSOLE_BOOTSTRAP_FILE: configPath, AGENT_CONSOLE_BOOTSTRAP_DRY_RUN: false });

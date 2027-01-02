@@ -158,6 +158,7 @@ describe('embedded tool policy final state (Issue #2368)', () => {
       resolveEmbeddedAgentSandboxConfigFn ?? DEFAULT_RESOLVE_EMBEDDED_SANDBOX_CONFIG,
     );
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

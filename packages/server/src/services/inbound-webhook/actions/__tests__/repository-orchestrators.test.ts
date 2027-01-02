@@ -36,6 +36,7 @@ import { inboundWebhookDeliveryId } from '../../receive.js';
 import type { AttachmentFetch, AttachmentFetchLimits } from '../../attachments.js';
 import { rootLogger } from '../../../../lib/logger.js';
 import { v2Body } from '../../../../__tests__/utils/inbound-webhook-body.js';
+import { TEST_NOTIFICATION_ENTER } from '../../../../__tests__/utils/notification-enter-test-timing.js';
 
 const TEST_CONFIG_DIR = '/test/config-inbound-webhook-action';
 const TEST_REPO_PATH = '/test/repo-inbound-webhook-action';
@@ -104,6 +105,7 @@ describe('inbound webhook action: repository orchestrators', () => {
     });
     repositoryManager = await RepositoryManager.create({ repository: repositoryRepo });
     sessionManager = await SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       pathExists: async () => true,
       sessionRepository: new SqliteSessionRepository(db()),
@@ -240,7 +242,7 @@ describe('inbound webhook action: repository orchestrators', () => {
   it('a paused target: exactly one inbound-event row whose params carry both paths, files present before and after the resume', async () => {
     const handler = registerOnCapturingQueue();
     const { session } = await designatedSession();
-    await sessionManager.pauseSession(session.id);
+    await sessionManager.pauseSession(session.id, 'user');
     const deliveries = watchDeliveries();
     const payload = payloadOf();
 
@@ -266,7 +268,7 @@ describe('inbound webhook action: repository orchestrators', () => {
   it('an embedded target: the same files and fields, addressed to its embedded-agent worker', async () => {
     const handler = registerOnCapturingQueue();
     const { session, worker } = await designatedSession('embedded');
-    await sessionManager.pauseSession(session.id);
+    await sessionManager.pauseSession(session.id, 'user');
     const deliveries = watchDeliveries();
     const payload = payloadOf();
 
@@ -465,7 +467,7 @@ describe('inbound webhook action: repository orchestrators', () => {
       const handler = registerOnCapturingQueue({ attachmentFetch: stubFetch, attachmentLimits: limits });
       const live = await designatedSession();
       const paused = await designatedSession();
-      await sessionManager.pauseSession(paused.session.id);
+      await sessionManager.pauseSession(paused.session.id, 'user');
       const deliveries = watchDeliveries();
       const payload = payloadOf('wh-att-2', BODY);
 

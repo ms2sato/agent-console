@@ -49,12 +49,14 @@ import type {
 } from './worker-types.js';
 import type { InternalSession, SessionCreationContext } from './internal-types.js';
 import { isFreshStartSdkSessionId, resolveStartupIntent, type StartupIntent } from './startup-intent.js';
+import { unknownConversationExistence, type AskConversationExistence } from './agents/conversation-existence.js';
 import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import type { UserMode } from './user-mode.js';
 import { assertSpawnCwdExists, SpawnCwdMissingError } from './user-mode.js';
-import { SessionDeletingError, SessionPausingError } from '../lib/errors.js';
+import { SessionDeletingError, SessionPausingError, ServerStoppingError } from '../lib/errors.js';
 import type { AgentConsoleContext } from './agent-console-env.js';
 import { ActivityDetector } from './activity-detector.js';
+import { startupQuestionPatternsFor } from './agents/startup-question-patterns.js';
 import { CLAUDE_CODE_AGENT_ID } from './agent-manager.js';
 import type { AgentManager } from './agent-manager.js';
 import { agentWorkerEnvVars, expandTemplate } from '../lib/template.js';
@@ -63,7 +65,7 @@ import { serverConfig } from '../lib/server-config.js';
 import type { WorkerOutputFileManager } from '../lib/worker-output-file.js';
 import { buildPtyNotificationText } from '../lib/pty-notification.js';
 import { extractCommandToken } from '../lib/command-token.js';
-import { buildDirectSentinelShellCommand, buildElevatedSentinelCommand } from './sentinel-spawn-command.js';
+import { buildDirectSentinelShellCommand, buildElevatedSentinelCommand, withExitAfterAgent } from './sentinel-spawn-command.js';
 import { getUnsetEnvPrefix } from './env-filter.js';
 import type { McpTokenRegistry } from '../mcp/mcp-auth.js';
 import { CWD_FAILED_EXIT_CODE, isMultiUserAuthMode, writeUserOwnedSecretFile, rmRecursiveAsUser, shouldElevateForUser, type runAsUser } from './privilege-elevation.js';
@@ -82,6 +84,12 @@ import { NOTIFICATION_IDLE_GATE_DEFAULTS } from './pause-disposition.js';
 
 const logger = createLogger('worker-manager');
 
+/** Bounds each delete of a worker's token or prompt file; an activation can be waiting for it. */
+const WORKER_FILE_DELETE_TIMEOUT_MS = 30_000;
+
+/** Bounds each write of a worker's token or prompt file, so that an activation cannot hang on it. */
+const WORKER_FILE_WRITE_TIMEOUT_MS = 30_000;
+
 /** Name of the env var carrying the MCP token FILE PATH (never the raw token). */
 const MCP_TOKEN_FILE_ENV_VAR = 'AGENT_CONSOLE_MCP_TOKEN_FILE';
 
@@ -91,6 +99,9 @@ const PTY_EXIT_TIMEOUT_MS = 5000;
 // the pre-sentinel swallow gate keeps the worker's output log at 0 bytes
 // forever with no other signal. This bounds that silence.
 const SENTINEL_WATCHDOG_TIMEOUT_MS = 15000;
+
+/** The size an agent terminal starts with, shared by its PTY and its screen model. */
+const AGENT_TERMINAL_SIZE = { cols: 120, rows: 30 } as const;
 
 /**
  * Format a Date as ISO-8601 with the LOCAL UTC offset (e.g.
@@ -119,8 +130,8 @@ function formatIsoWithLocalOffset(date: Date): string {
 export interface WorkerContext {
   sessionId: string;
   /**
-   * The session object the caller captured before activating. It is only compared by identity, right before the
-   * spawn, to learn whether the session was deleted or replaced while activation was parked on an await.
+   * The session object the caller captured before activating. Before each file write and the spawn it is asked,
+   * by identity, whether the session was deleted or replaced and whether the worker is still wanted.
    */
   session: InternalSession;
   locationPath: string;
@@ -129,19 +140,18 @@ export interface WorkerContext {
   username: string;
   /** Path resolver for session data directories (messages, memos, outputs). */
   resolver: SessionDataPathResolver;
-  /**
-   * For an activation that revives an existing worker on attach: whether a
-   * restart has taken the worker over. Read right before the spawn, with
-   * nothing awaited in between; true rejects with `ActivationSupersededError`.
-   * A restart's own activation never passes it.
-   */
-  isSuperseded?: () => boolean;
 }
 
-/** An activation gave way to a restart of its worker and spawned nothing. */
+/** What the checks of an activation read. */
+type ActivationContext = WorkerContext & { revived: boolean };
+
+/** A prompt or MCP token file of one worker. */
+type WorkerSecretFile = NonNullable<InternalAgentWorker['promptFile']>;
+
+/** An activation gave way to a restart or the deletion of its worker and spawned nothing. */
 export class ActivationSupersededError extends Error {
   constructor() {
-    super('A restart of this worker took over the activation');
+    super('The worker was restarted or deleted');
     this.name = 'ActivationSupersededError';
   }
 }
@@ -269,6 +279,32 @@ export interface AgentActivationParams extends WorkerContext {
   createdByUserId?: string;
 }
 
+/** What an agent activation did. */
+export interface AgentActivationResult {
+  /** False when the worker already had a terminal: the caller has nothing to announce. */
+  spawned: boolean;
+  /**
+   * The activation started a new conversation where the caller asked for, or the worker stood for, an
+   * earlier one. False when nothing was spawned.
+   */
+  startedNewConversation: boolean;
+  /** This activation attached the session's initial prompt. False when nothing was spawned. */
+  initialPromptAttached: boolean;
+}
+
+/** What an unexpected agent exit looked like, for the listener that decides what it means. */
+export interface AgentExit {
+  /** The activation that just ended typed the initial prompt. */
+  typedInitialPrompt: boolean;
+  exitCode: number;
+  signal: string | null;
+  exitedAt: number;
+  /** How long the ended terminal had been up. */
+  uptimeMs: number;
+  /** When a person's input last reached that terminal; null when none did. */
+  lastHumanInputAt: number | null;
+}
+
 /**
  * Parameters for activating a terminal worker's PTY.
  */
@@ -298,7 +334,9 @@ export type GlobalActivityCallback = (
 export type PtyExitCallback = (
   sessionId: string,
   workerId: string,
-  reason: ExitReason
+  reason: ExitReason,
+  /** Set for an unexpected exit of an agent worker while the server is not shutting down. */
+  agentExit?: AgentExit
 ) => void;
 
 /**
@@ -324,6 +362,16 @@ export type OnInitialPromptInjectedCallback = (sessionId: string, workerId: stri
 /** Who wrote the input: a person, or the server on its own. */
 export type InputOrigin = 'human' | 'server';
 
+/** Resolves to null where the activation gave way: to a restart or the deletion of its worker, or to the worker's removal from the session. */
+export async function nullIfSuperseded<T>(activation: Promise<T>): Promise<T | null> {
+  try {
+    return await activation;
+  } catch (err) {
+    if (err instanceof ActivationSupersededError) return null;
+    throw err;
+  }
+}
+
 /**
  * Session info for notification events.
  * Minimal interface to avoid circular dependency with InternalSession.
@@ -341,8 +389,25 @@ export class WorkerManager {
   private globalActivityCallback?: GlobalActivityCallback;
   private globalPtyExitCallback?: PtyExitCallback;
   private globalWorkerExitCallback?: GlobalWorkerExitCallback;
+  private serverShuttingDown = false;
+  /**
+   * Work that an unexpected exit started and that has not settled, by worker id: the deletion of the
+   * MCP token and prompt files, and what the exit listener adds with `addExitWork`. The paths derive
+   * from the id, so the next activation of the same id, also on a new worker object, waits before it
+   * writes. No entry ever rejects.
+   */
+  private readonly exitFileCleanups = new Map<string, Promise<void>>();
+  /**
+   * The activation in progress of each PTY worker object. A second caller waits for it and then
+   * decides for itself, so two never start a process or write the same files. Keyed by object, not
+   * id: a restart activates a new object and never waits. No entry ever rejects.
+   */
+  private readonly ptyActivations = new WeakMap<InternalPtyWorker, Promise<void>>();
+  /** The ids of the workers deleted, or being deleted, from each session object. */
+  private readonly deletedWorkers = new WeakMap<InternalSession, Set<string>>();
   private onInitialPromptInjectedCallback?: OnInitialPromptInjectedCallback;
   private onPtyAttachedCallback?: (sessionId: string, workerId: string) => void;
+  private onPtyDetachedCallback?: (workerId: string) => void;
 
   private answerQuietMs: number = NOTIFICATION_IDLE_GATE_DEFAULTS.answerQuietMs;
 
@@ -375,14 +440,74 @@ export class WorkerManager {
     /** Test seam for the pre-spawn cwd existence check. Defaults to the real implementation. */
     private assertSpawnCwdFn: typeof assertSpawnCwdExists = assertSpawnCwdExists,
     /**
-     * The error to refuse a spawn with when the captured session was deleted, is pausing or was replaced while
-     * activation was parked on its awaits (null when the spawn may proceed). Read synchronously right before
-     * `spawnPty`.
+     * The error to refuse a spawn with when the server is stopping, or the captured session was deleted, is
+     * pausing or was replaced while activation was parked on its awaits (null when the spawn may proceed).
+     * Read synchronously right before `spawnPty`.
      */
     private getSpawnRefusal?: (sessionId: string, session: InternalSession) => Error | null,
+    /** Whether a conversation exists on the agent's side. Defaults to "unknown", which changes nothing. */
+    private askConversationExistence: AskConversationExistence = unknownConversationExistence,
+    /** Whether a restart of the worker is in flight. Its new object joins the session only after its own activation. */
+    private isRestartInFlight: (sessionId: string, workerId: string) => boolean = () => false,
   ) {
     this.userMode = userMode;
     this.agentManager = agentManager;
+  }
+
+  /** A deletion of the worker has begun: no activation of its id may write or spawn from here. */
+  markWorkerDeleted(session: InternalSession, workerId: string): void {
+    const ids = this.deletedWorkers.get(session) ?? new Set<string>();
+    this.deletedWorkers.set(session, ids.add(workerId));
+  }
+
+  /** The deletion failed: the worker is still there. */
+  unmarkWorkerDeleted(session: InternalSession, workerId: string): void {
+    this.deletedWorkers.get(session)?.delete(workerId);
+  }
+
+  isWorkerDeleted(session: InternalSession, workerId: string): boolean {
+    return this.deletedWorkers.get(session)?.has(workerId) ?? false;
+  }
+
+  /**
+   * Whether the deletion of the worker has finished. Only then may a refused start remove the worker's
+   * output: a running deletion may still fail and keep the worker, and its own cleanup removes the output.
+   */
+  isWorkerDeletionFinished(session: InternalSession, workerId: string): boolean {
+    return this.isWorkerDeleted(session, workerId) && !session.workers.has(workerId);
+  }
+
+  /**
+   * Whether the worker was deleted, or, for an attach or a resume, another worker object has taken
+   * the id over. A new worker object (`revived: false`) may not have joined the session yet.
+   */
+  private isActivationOvertaken(worker: InternalPtyWorker, params: ActivationContext): boolean {
+    if (this.isWorkerDeleted(params.session, worker.id)) return true;
+    if (!params.revived) return false;
+    return this.isRestartInFlight(params.sessionId, worker.id) || params.session.workers.get(worker.id) !== worker;
+  }
+
+  /**
+   * Throws where the activation must not write or spawn. Every file write and spawn of an
+   * activation calls this with nothing awaited in between.
+   */
+  private assertActivationMayProceed(worker: InternalPtyWorker, params: ActivationContext): void {
+    const spawnRefusal = this.getSpawnRefusal?.(params.sessionId, params.session);
+    if (spawnRefusal) throw spawnRefusal;
+    if (this.isActivationOvertaken(worker, params)) throw new ActivationSupersededError();
+  }
+
+  /** The unsettled work of an unexpected exit of this worker id, if any. */
+  pendingExitWork(workerId: string): Promise<void> | undefined {
+    return this.exitFileCleanups.get(workerId);
+  }
+
+  /** Make the next activation of this worker id wait for `work` too. `work` must not reject. */
+  addExitWork(workerId: string, work: Promise<void>): void {
+    const combined: Promise<void> = Promise.allSettled([this.exitFileCleanups.get(workerId), work]).then(() => {
+      if (this.exitFileCleanups.get(workerId) === combined) this.exitFileCleanups.delete(workerId);
+    });
+    this.exitFileCleanups.set(workerId, combined);
   }
 
   /**
@@ -400,6 +525,11 @@ export class WorkerManager {
     this.globalPtyExitCallback = callback;
   }
 
+  /** A PTY that ends from here on is part of the server's own shutdown, not an unexpected agent exit. */
+  markServerShuttingDown(): void {
+    this.serverShuttingDown = true;
+  }
+
   /**
    * Set a global callback for all worker exit events (for notifications).
    */
@@ -410,6 +540,11 @@ export class WorkerManager {
   /** Called after an agent or terminal worker got a terminal (first activation, restore, restart). */
   setOnPtyAttached(callback: (sessionId: string, workerId: string) => void): void {
     this.onPtyAttachedCallback = callback;
+  }
+
+  /** Called when an agent or terminal worker's terminal ended (unexpected exit or managed kill). */
+  setOnPtyDetached(callback: (workerId: string) => void): void {
+    this.onPtyDetachedCallback = callback;
   }
 
   private notifyPtyAttached(sessionId: string, workerId: string): void {
@@ -455,7 +590,11 @@ export class WorkerManager {
       activityState: 'unknown',
       activityDetector: null,
       postInjectionOutputBytes: 0,
+      typedInitialPrompt: false,
+      initialPromptAttached: false,
+      activatedAt: null,
       commandInjected: false,
+      commandInjectedAt: null,
       lastOutputAt: null,
       lastHumanInputAt: null,
       answerQuietUntil: null,
@@ -571,19 +710,103 @@ export class WorkerManager {
   async activateAgentWorkerPty(
     worker: InternalAgentWorker,
     params: AgentActivationParams
-  ): Promise<void> {
+  ): Promise<AgentActivationResult> {
+    worker.claudeConfigDir = undefined;
+    return this.runPtyActivationInTurn(worker, params, () => this.runAgentActivation(worker, params));
+  }
+
+  /** Run `run` once no other activation of the worker object is in progress. */
+  private async runPtyActivationInTurn<T>(
+    worker: InternalPtyWorker,
+    params: ActivationContext,
+    run: () => Promise<T>
+  ): Promise<T> {
+    let running = this.ptyActivations.get(worker);
+    if (running) {
+      do {
+        await running;
+      } while ((running = this.ptyActivations.get(worker)));
+      // What changed during the wait ends it before anything is written: the file paths derive from
+      // the id, so they may now belong to another worker object.
+      try {
+        this.assertActivationMayProceed(worker, params);
+      } catch (err) {
+        return this.rethrowWithoutDeletedOutput(worker, params, err);
+      }
+    }
+    // Nothing may be awaited between the empty lookup above and this entry.
+    const activation = run().catch((err: unknown) => this.rethrowWithoutDeletedOutput(worker, params, err));
+    const settled = Promise.allSettled([activation]).then(() => {
+      this.ptyActivations.delete(worker);
+    });
+    this.ptyActivations.set(worker, settled);
+    return activation;
+  }
+
+  /**
+   * Rethrow the error of an activation, first deleting the output of a worker whose deletion has
+   * finished: loading it may have written the manifest again after the deletion's own cleanup.
+   */
+  private async rethrowWithoutDeletedOutput(
+    worker: InternalPtyWorker,
+    params: ActivationContext,
+    error: unknown,
+  ): Promise<never> {
+    if (this.isWorkerDeletionFinished(params.session, worker.id)) {
+      try {
+        await this.workerOutputFileManager.deleteWorkerOutput(params.sessionId, worker.id, params.resolver);
+      } catch (err) {
+        logger.warn(
+          { sessionId: params.sessionId, workerId: worker.id, err },
+          'Failed to delete the output of a deleted worker',
+        );
+      }
+    }
+    throw error;
+  }
+
+  /** @internal Exported for testing. Whether an activation of the worker object is in progress. */
+  hasPtyActivationInProgress(worker: InternalPtyWorker): boolean {
+    return this.ptyActivations.has(worker);
+  }
+
+  /** The body of {@link activateAgentWorkerPty}. Only that method calls it. */
+  private async runAgentActivation(
+    worker: InternalAgentWorker,
+    params: AgentActivationParams
+  ): Promise<AgentActivationResult> {
+    // Before the check below, so that no await separates it from what follows.
+    const exitCleanup = this.exitFileCleanups.get(worker.id);
+    if (exitCleanup) await exitCleanup;
+
+    // Also before the check: the question takes long.
+    const conversationAbsent = await this.isConversationToContinueAbsent(worker, params);
+
     // Idempotent: If PTY already active, skip
     if (worker.pty !== null) {
       logger.debug(
         { workerId: worker.id, existingPid: worker.pty.pid },
         'Agent worker PTY already active, skipping activation'
       );
-      return;
+      return { spawned: false, startedNewConversation: false, initialPromptAttached: false };
     }
 
     const { sessionId, locationPath, agentId, repositoryEnvVars, repositoryId, context } = params;
     let startupIntent = params.startupIntent;
     let initialPrompt = params.initialPrompt;
+    const freshStartMarked = isFreshStartSdkSessionId(worker.sdkSessionId);
+
+    // Nothing to continue: start the agent under the same id. Whether the initial
+    // prompt goes with it is a separate question, answered by the session's own
+    // prompt state alone.
+    if (conversationAbsent) {
+      startupIntent = resolveStartupIntent('fresh', {
+        deliverInitialPromptOnActivation: worker.deliverInitialPromptOnActivation,
+        initialPrompt: params.session.initialPrompt,
+        initialPromptDelivered: params.session.initialPromptDelivered,
+      });
+      initialPrompt = startupIntent === 'deliver-initial-prompt' ? params.session.initialPrompt : undefined;
+    }
 
     // Fresh-start sentinel (converted session): the worker must start a NEW
     // conversation, whatever the caller resolved. Resume-style callers resolve
@@ -594,7 +817,7 @@ export class WorkerManager {
     // empty string is a specified value and is kept. The mint step below
     // renders a new id instead of the sentinel (the effective intent is never
     // 'continue' here), so it never reaches a rendered command.
-    if (isFreshStartSdkSessionId(worker.sdkSessionId)) {
+    if (freshStartMarked) {
       const promptNotHanded = params.initialPrompt === undefined || params.initialPrompt === null;
       startupIntent = resolveStartupIntent('fresh', {
         deliverInitialPromptOnActivation: worker.deliverInitialPromptOnActivation,
@@ -673,6 +896,9 @@ export class WorkerManager {
     let capturedCommand: string | undefined;
     let mintedToken: string | undefined;
     let tokenFileWritten = false;
+    // What this activation wrote: the worker's own fields may have changed by the time it gives way.
+    let ownPromptFile: WorkerSecretFile | undefined;
+    let ownTokenFile: WorkerSecretFile | undefined;
     try {
       // Persist initialPrompt to a file and inject a short `"$(cat '<path>')"`
       // substitution instead of embedding the raw prompt on the sentinel-
@@ -704,11 +930,14 @@ export class WorkerManager {
         // stream), the catch block's cleanup below still reaches this path
         // -- `rmRecursiveAsUser`'s `rm -f` is idempotent on a missing or
         // partial file either way.
-        worker.promptFile = { filePath, username: params.username };
+        this.assertActivationMayProceed(worker, params);
+        ownPromptFile = { filePath, username: params.username };
+        worker.promptFile = ownPromptFile;
         const writeResult = await writeUserOwnedSecretFile({
           username: params.username,
           filePath,
           content: initialPrompt,
+          timeoutMs: WORKER_FILE_WRITE_TIMEOUT_MS,
           runAsUserImpl: this.runAsUserImpl,
         });
         if (writeResult.exitCode !== 0 || writeResult.timedOut) {
@@ -745,7 +974,9 @@ export class WorkerManager {
       // caller's persistSession() call after this method returns is what
       // durably writes the mint -- there is no separate persist call inside
       // this method.
-      const sdkSessionId = startupIntent !== 'continue' ? crypto.randomUUID() : worker.sdkSessionId;
+      // An absent conversation keeps its id: the agent never began it.
+      const mintsConversationId = startupIntent !== 'continue' && !conversationAbsent;
+      const sdkSessionId = mintsConversationId ? crypto.randomUUID() : worker.sdkSessionId;
       if (isFreshStartSdkSessionId(sdkSessionId)) {
         throw new Error(`Refusing to render the fresh-start sentinel as a conversation id (worker ${worker.id})`);
       }
@@ -861,6 +1092,7 @@ export class WorkerManager {
               'Could not resolve OS user home directory for MCP token file; skipping MCP token mint',
             );
           } else {
+            this.assertActivationMayProceed(worker, params);
             const token = this.mcpTokenRegistry.mint({
               sessionId,
               workerId: worker.id,
@@ -883,17 +1115,19 @@ export class WorkerManager {
             // The outer catch block's cleanup must reach this path even when
             // the failure happens mid-write, not only on a clean exitCode
             // !== 0 result.
-            worker.mcpToken = { filePath: tokenFilePath, username: params.username };
+            ownTokenFile = { filePath: tokenFilePath, username: params.username };
+            worker.mcpToken = ownTokenFile;
             const writeResult = await writeUserOwnedSecretFile({
               username: params.username,
               filePath: tokenFilePath,
               content: token,
+              timeoutMs: WORKER_FILE_WRITE_TIMEOUT_MS,
               runAsUserImpl: this.runAsUserImpl,
             });
             if (writeResult.exitCode !== 0 || writeResult.timedOut) {
               const failure = new Error(`Failed to write MCP token file for worker ${worker.id}`);
-              // A restart has taken the worker over: the catch below handles it.
-              if (params.isSuperseded?.()) {
+              // The worker was deleted or taken over: the catch below handles it.
+              if (this.isActivationOvertaken(worker, params)) {
                 const { exitCode, timedOut, stderr } = writeResult;
                 throw Object.assign(failure, { exitCode, timedOut, stderr });
               }
@@ -930,20 +1164,17 @@ export class WorkerManager {
 
       await this.assertSpawnCwdFn(locationPath, params.username);
 
-      // Activation can be parked on the awaits above while a deletion or pause starts and finishes, clearing its
-      // marker: re-check synchronously (no await before the spawn) so no PTY outlives the session. Thrown inside
-      // the try, so the catch below revokes the token and deletes the prompt file.
-      const spawnRefusal = this.getSpawnRefusal?.(sessionId, params.session);
-      if (spawnRefusal) throw spawnRefusal;
-      if (params.isSuperseded?.()) throw new ActivationSupersededError();
+      // Activation can be parked on the awaits above while a deletion, pause or restart starts and
+      // finishes: ask again (no await before the spawn) so no PTY outlives its worker. Thrown inside
+      // the try, so the catch below takes back the token and the files.
+      this.assertActivationMayProceed(worker, params);
 
       const ptyProcess = this.userMode.spawnPty({
         type: 'agent',
         username: params.username,
         cwd: locationPath,
         additionalEnvVars,
-        cols: 120,
-        rows: 30,
+        ...AGENT_TERMINAL_SIZE,
         command,
         agentConsoleContext,
         sentinel,
@@ -963,14 +1194,28 @@ export class WorkerManager {
           this.globalActivityCallback?.(sessionId, worker.id, state);
         },
         activityPatterns: agent.activityPatterns,
+        startupQuestionPatterns: startupQuestionPatternsFor(agent),
+        terminalSize: AGENT_TERMINAL_SIZE,
       });
 
       worker.pty = ptyProcess;
       worker.sdkSessionId = sdkSessionId;
+      // A new conversation that did not get the prompt ends the obligation to deliver it.
+      if (mintsConversationId && promptFilePath === undefined) worker.deliverInitialPromptOnActivation = false;
+      worker.typedInitialPrompt = false;
+      worker.initialPromptAttached = promptFilePath !== undefined;
+      worker.activatedAt = Date.now();
       worker.activityDetector = activityDetector;
       worker.agentId = agent.id;
       worker.loginShellSentinel = sentinel;
-      worker.pendingCommand = command;
+      const typedLine = withExitAfterAgent(command);
+      if (typedLine === command) {
+        logger.info(
+          { workerId: worker.id, sessionId },
+          'Agent command is not a plain single line; the terminal stays open after the agent ends',
+        );
+      }
+      worker.pendingCommand = typedLine;
       // A re-activation replaces the deferred; settle the old one so no waiter is stranded.
       worker.commandInjection?.resolve();
       let resolveInjection: () => void = () => {};
@@ -978,6 +1223,7 @@ export class WorkerManager {
       worker.commandInjection = { promise: injected, resolve: resolveInjection };
       worker.postInjectionOutputBytes = 0;
       worker.commandInjected = false;
+      worker.commandInjectedAt = null;
       worker.lastOutputAt = null;
       worker.lastHumanInputAt = null;
       worker.answerQuietUntil = null;
@@ -990,13 +1236,41 @@ export class WorkerManager {
 
       this.setupWorkerEventHandlers(worker, sessionId, params.resolver, { command, username: params.username, sentinel, cwd: locationPath });
       this.notifyPtyAttached(sessionId, worker.id);
+      if (conversationAbsent && startupIntent !== 'deliver-initial-prompt' && params.session.initialPrompt?.trim()) {
+        // Only a worker that was meant to get the prompt is worth a warning.
+        if (worker.deliverInitialPromptOnActivation) {
+          logger.warn(
+            { event: 'agent_started_fresh_without_prompt', sessionId, workerId: worker.id, reason: 'conversation_absent' },
+            'Agent started a new conversation without the initial prompt',
+          );
+        } else {
+          logger.info(
+            { event: 'agent_started_new_conversation', sessionId, workerId: worker.id },
+            'Agent started a new conversation',
+          );
+        }
+      }
+      return {
+        spawned: true,
+        startedNewConversation: conversationAbsent || freshStartMarked,
+        initialPromptAttached: promptFilePath !== undefined,
+      };
     } catch (err) {
-      if (err instanceof ActivationSupersededError || params.isSuperseded?.()) {
-        // The restart owns the token and prompt file paths now, and its token
-        // is registered under the same worker id: take back only what this
-        // activation minted, and delete nothing.
+      if (err instanceof ActivationSupersededError || this.isActivationOvertaken(worker, params)) {
+        const deleted = this.isWorkerDeleted(params.session, worker.id);
+        // A restart owns the token and prompt file paths now, and its token is registered under the
+        // same worker id: take back only what this activation minted.
         if (mintedToken !== undefined) this.mcpTokenRegistry?.revoke(mintedToken);
-        if (tokenFileWritten) {
+        if (deleted) {
+          // A write of this activation may have landed after the deletion's own cleanup.
+          // Registered as exit work: if the deletion fails, the next start of this id writes after the removal.
+          const removal = (async () => {
+            if (ownPromptFile) await this.deleteSecretFile(worker.id, ownPromptFile, 'Failed to delete prompt file');
+            if (ownTokenFile) await this.deleteSecretFile(worker.id, ownTokenFile, 'Failed to delete MCP token file');
+          })();
+          this.addExitWork(worker.id, removal);
+          await removal;
+        } else if (tokenFileWritten) {
           logger.warn(
             { sessionId, workerId: worker.id },
             'An attach gave way to a restart after writing its MCP token file: the token file may hold a revoked token; restart the worker to renew it',
@@ -1007,11 +1281,15 @@ export class WorkerManager {
         if (
           err instanceof ActivationSupersededError ||
           err instanceof SessionDeletingError ||
-          err instanceof SessionPausingError
+          err instanceof SessionPausingError ||
+          err instanceof ServerStoppingError
         ) {
           throw err;
         }
-        logger.warn({ sessionId, workerId: worker.id, err }, 'An attach failed after a restart took its worker over');
+        logger.warn(
+          { sessionId, workerId: worker.id, err },
+          deleted ? 'A start failed after its worker was deleted' : 'An attach failed after a restart took its worker over',
+        );
         throw new ActivationSupersededError();
       }
       if (err instanceof SpawnCwdMissingError) {
@@ -1041,14 +1319,22 @@ export class WorkerManager {
   async activateTerminalWorkerPty(
     worker: InternalTerminalWorker,
     params: TerminalActivationParams
-  ): Promise<void> {
+  ): Promise<{ spawned: boolean }> {
+    return this.runPtyActivationInTurn(worker, params, () => this.runTerminalActivation(worker, params));
+  }
+
+  /** The body of {@link activateTerminalWorkerPty}. Only that method calls it. */
+  private async runTerminalActivation(
+    worker: InternalTerminalWorker,
+    params: TerminalActivationParams
+  ): Promise<{ spawned: boolean }> {
     // Idempotent: If PTY already active, skip
     if (worker.pty !== null) {
       logger.debug(
         { workerId: worker.id, existingPid: worker.pty.pid },
         'Terminal worker PTY already active, skipping activation'
       );
-      return;
+      return { spawned: false };
     }
 
     const { sessionId, locationPath, repositoryEnvVars } = params;
@@ -1076,9 +1362,7 @@ export class WorkerManager {
     await this.assertSpawnCwdFn(locationPath, params.username);
 
     // No await between this check and the spawn (see activateAgentWorkerPty).
-    const spawnRefusal = this.getSpawnRefusal?.(sessionId, params.session);
-    if (spawnRefusal) throw spawnRefusal;
-    if (params.isSuperseded?.()) throw new ActivationSupersededError();
+    this.assertActivationMayProceed(worker, params);
 
     const ptyProcess = this.userMode.spawnPty({
       type: 'terminal',
@@ -1093,6 +1377,7 @@ export class WorkerManager {
 
     this.setupWorkerEventHandlers(worker, sessionId, params.resolver);
     this.notifyPtyAttached(sessionId, worker.id);
+    return { spawned: true };
   }
 
   /**
@@ -1183,6 +1468,7 @@ export class WorkerManager {
           worker.pty.write(worker.pendingCommand + '\r');
           worker.pendingCommand = undefined;
           worker.commandInjected = true;
+          worker.commandInjectedAt = Date.now();
           worker.commandInjection?.resolve();
           // "Delivered" for a terminal-agent worker means this injection write
           // occurred while a prompt file was attached to the command. This is
@@ -1192,11 +1478,13 @@ export class WorkerManager {
           // cannot observe actual agent receipt; do not approximate it with
           // activity-pattern heuristics.
           if (worker.promptFile !== null) {
+            worker.typedInitialPrompt = true;
             this.onInitialPromptInjectedCallback?.(sessionId, worker.id);
           }
         } else {
           // Nothing to type (empty command or no PTY): the injection step is trivially done.
           worker.commandInjected = true;
+          worker.commandInjectedAt = Date.now();
           worker.commandInjection?.resolve();
         }
         const afterSentinel = haystack.slice(idx + sentinel.length).replace(/^[\r\n]+/, '');
@@ -1221,7 +1509,7 @@ export class WorkerManager {
       if (worker.type === 'agent' && !worker.loginShellSentinel && !worker.pendingCommand) {
         worker.postInjectionOutputBytes += dataBytes;
         worker.lastOutputAt = Date.now();
-        for (const notify of [...worker.postInjectionOutputWaiters]) notify();
+        for (const notify of [...worker.postInjectionOutputWaiters]) notify(data);
       }
 
       this.workerOutputFileManager.bufferOutput(sessionId, worker.id, data, resolver, worker.epoch);
@@ -1241,8 +1529,28 @@ export class WorkerManager {
 
     const pty = worker.pty;
     const onExitDisposable = pty.onExit(async ({ exitCode, signal }) => {
+      // Read before any await below: the facts of the exit are those of this moment.
+      const exitedAt = Date.now();
+      const { activatedAt, lastHumanInputAt } =
+        worker.type === 'agent' ? worker : { activatedAt: null, lastHumanInputAt: null };
       const signalStr = signal !== undefined ? String(signal) : null;
       logger.info({ workerId: worker.id, pid: pty.pid, exitCode, signal: signalStr }, 'Worker exited');
+
+      // Managed stops (killWorker) dispose this listener before killing, so only a
+      // server shutdown is left to tell apart from an unexpected exit.
+      if (worker.type === 'agent' && !this.serverShuttingDown) {
+        logger.warn(
+          {
+            event: 'agent_worker_exited',
+            sessionId,
+            workerId: worker.id,
+            agentId: worker.agentId,
+            exitCode,
+            signal: signalStr,
+          },
+          'Agent worker exited',
+        );
+      }
 
       // Sentinel watchdog: the worker exited (naturally, e.g.
       // the agent binary failed to start) before the sentinel was ever
@@ -1251,13 +1559,11 @@ export class WorkerManager {
       // already cleared.
       clearSentinelWatchdog();
 
-      // Exit 127 ("command not found") on an agent worker is usually the
-      // spawn-shell chain itself failing to start, not the agent's own
-      // command -- the agent command is TYPED into an already-alive
-      // interactive shell (see sentinel-spawn-command.ts), and an
-      // interactive shell survives its own "command not found" rather
-      // than exiting. Surface this as a synthesized diagnostic message
-      // naming both suspects, hedged (see appendSpawnFailureNotification).
+      // Exit 127 ("command not found") on an agent worker: the typed command
+      // line ends the shell with the agent's status, so a missing agent
+      // command ends the terminal with 127. The spawn-shell chain failing to
+      // start gives the same code. Surface this as a synthesized diagnostic
+      // message naming both suspects, hedged (see appendSpawnFailureNotification).
       // Must be awaited BEFORE the rest of teardown: the delegate path
       // never has a WebSocket client attached to trigger a flush, so the
       // bytes must be forced to disk here or they are lost with the
@@ -1314,20 +1620,16 @@ export class WorkerManager {
       // Mark worker as deactivated (PTY no longer running)
       this.detachPty(worker);
 
-      if (worker.type === 'agent' && worker.activityDetector) {
-        worker.activityDetector.dispose();
-        worker.activityDetector = null;
-      }
-
       if (worker.type === 'agent') {
         worker.loginShellSentinel = undefined;
         worker.pendingCommand = undefined;
         this.settleReadinessInputs(worker);
-        // Fire-and-forget: this callback is a synchronous PTY event listener
-        // and cannot be awaited by its caller. Failures are logged inside
-        // revokeAndDeleteMcpToken itself.
-        void this.revokeAndDeleteMcpToken(worker);
-        void this.deletePromptFile(worker);
+        // After the detach: leaving `asking` must not find a terminal to type into.
+        this.endActivityDetection(worker, sessionId);
+        worker.activityDetector = null;
+        // This callback is a synchronous PTY event listener and cannot be
+        // awaited by its caller; the next activation of this id waits instead.
+        this.startExitFileCleanup(worker);
       }
 
       const callbacksSnapshot = Array.from(worker.connectionCallbacks.values());
@@ -1337,7 +1639,21 @@ export class WorkerManager {
 
       // Notify listeners about worker exit
       this.globalWorkerExitCallback?.(sessionId, worker.id, exitCode, 'unexpected');
-      this.globalPtyExitCallback?.(sessionId, worker.id, 'unexpected');
+      this.globalPtyExitCallback?.(
+        sessionId,
+        worker.id,
+        'unexpected',
+        worker.type === 'agent' && !this.serverShuttingDown
+          ? {
+              typedInitialPrompt: worker.typedInitialPrompt,
+              exitCode,
+              signal: signalStr,
+              exitedAt,
+              uptimeMs: exitedAt - (activatedAt ?? exitedAt),
+              lastHumanInputAt,
+            }
+          : undefined,
+      );
     });
     if (onExitDisposable) {
       disposables.push({ dispose: () => onExitDisposable.dispose() });
@@ -1412,7 +1728,7 @@ export class WorkerManager {
         command: commandToken,
         username,
         exitCode: String(exitCode),
-        diagnosis: `usually means a required program is missing for user '${username}': the spawn shell itself, or the agent command '${commandToken}', is not installed or not on PATH`,
+        diagnosis: `usually means a required program is missing for user '${username}': the agent command '${commandToken}', or the spawn shell itself, is not installed or not on PATH`,
         remedy: `install and authenticate the agent CLI for user '${username}', or adjust this agent's command template -- check the server log's wrapperCommand field for this event to see which one was actually attempted`,
       },
       intent: 'triage',
@@ -1577,6 +1893,7 @@ export class WorkerManager {
     }
 
     worker.pty.resize(cols, rows);
+    if (worker.type === 'agent') worker.activityDetector?.resize(cols, rows);
     return true;
   }
 
@@ -1617,7 +1934,11 @@ export class WorkerManager {
             activityState: 'unknown',
             activityDetector: null,
             postInjectionOutputBytes: 0,
+            typedInitialPrompt: false,
+            initialPromptAttached: false,
+            activatedAt: null,
             commandInjected: false,
+            commandInjectedAt: null,
             lastOutputAt: null,
             lastHumanInputAt: null,
             answerQuietUntil: null,
@@ -1830,6 +2151,34 @@ export class WorkerManager {
   detachPty(worker: InternalPtyWorker): void {
     worker.pty?.dispose?.();
     worker.pty = null;
+    try {
+      this.onPtyDetachedCallback?.(worker.id);
+    } catch (err) {
+      logger.warn({ workerId: worker.id, err }, 'The PTY detach callback threw');
+    }
+  }
+
+  /**
+   * Ask whether the conversation an activation is about to continue exists on the agent's side.
+   * False, without asking, whenever this activation would not continue a known conversation.
+   */
+  private async isConversationToContinueAbsent(
+    worker: InternalAgentWorker,
+    params: AgentActivationParams,
+  ): Promise<boolean> {
+    if (worker.pty !== null || params.startupIntent !== 'continue') return false;
+    if (worker.sdkSessionId === null || isFreshStartSdkSessionId(worker.sdkSessionId)) return false;
+    const agent = this.agentManager.getAgent(params.agentId) ?? this.agentManager.getDefaultAgent();
+    if (!agent.continueTemplate) return false;
+    const answer = await this.askConversationExistence({
+      agentId: agent.id,
+      sessionId: params.sessionId,
+      conversationId: worker.sdkSessionId,
+      username: params.username,
+      cwd: params.locationPath,
+      repositoryEnvVars: params.repositoryEnvVars,
+    });
+    return answer === 'absent';
   }
 
   /**
@@ -1848,16 +2197,46 @@ export class WorkerManager {
     }
     worker.mcpToken = null;
     this.mcpTokenRegistry?.revokeByWorker(worker.id);
+    await this.deleteSecretFile(worker.id, token, 'Failed to delete MCP token file');
+  }
+
+  /**
+   * Tell the detector that the terminal's process ended. It reports a state
+   * change to listeners; a listener that throws must not stop the exit or kill
+   * that is cleaning up after the process.
+   */
+  private endActivityDetection(worker: InternalAgentWorker, sessionId: string): void {
     try {
-      await rmRecursiveAsUser(token.filePath, token.username, {
+      worker.activityDetector?.processEnded();
+    } catch (err) {
+      logger.error({ sessionId, workerId: worker.id, err }, 'Activity state callback failed as the agent process ended');
+    }
+  }
+
+  /** Delete a prompt or token file. Never throws: a failure is logged. */
+  private async deleteSecretFile(workerId: string, file: WorkerSecretFile, failureMessage: string): Promise<void> {
+    try {
+      const { exitCode, timedOut } = await rmRecursiveAsUser(file.filePath, file.username, {
+        timeoutMs: WORKER_FILE_DELETE_TIMEOUT_MS,
         runAsUserImpl: this.runAsUserImpl,
       });
+      // Returned, not thrown: the file may stay behind.
+      if (timedOut || exitCode !== 0) {
+        logger.warn({ workerId, filePath: file.filePath, exitCode, timedOut }, failureMessage);
+      }
     } catch (err) {
-      logger.warn(
-        { workerId: worker.id, filePath: token.filePath, err },
-        'Failed to delete MCP token file',
-      );
+      logger.warn({ workerId, filePath: file.filePath, err }, failureMessage);
     }
+  }
+
+  private startExitFileCleanup(worker: InternalAgentWorker): void {
+    const cleanup = Promise.allSettled([
+      this.revokeAndDeleteMcpToken(worker),
+      this.deletePromptFile(worker),
+    ]).then(() => {
+      if (this.exitFileCleanups.get(worker.id) === cleanup) this.exitFileCleanups.delete(worker.id);
+    });
+    this.exitFileCleanups.set(worker.id, cleanup);
   }
 
   /**
@@ -1873,16 +2252,7 @@ export class WorkerManager {
       return;
     }
     worker.promptFile = null;
-    try {
-      await rmRecursiveAsUser(promptFile.filePath, promptFile.username, {
-        runAsUserImpl: this.runAsUserImpl,
-      });
-    } catch (err) {
-      logger.warn(
-        { workerId: worker.id, filePath: promptFile.filePath, err },
-        'Failed to delete prompt file',
-      );
-    }
+    await this.deleteSecretFile(worker.id, promptFile, 'Failed to delete prompt file');
   }
 
   /**
@@ -2028,9 +2398,9 @@ export class WorkerManager {
         }
       }
 
-      // Dispose activity detector for agent workers
+      // Dispose activity detector for agent workers; the process has ended.
       if (worker.type === 'agent' && worker.activityDetector) {
-        worker.activityDetector.dispose();
+        this.endActivityDetection(worker, sessionId);
       }
 
       // MCP token cleanup runs LAST (and only for agent workers). Deliberately

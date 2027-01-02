@@ -190,7 +190,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
     const errorSpy = spyOn(rootLogger, 'error');
     const infoSpy = spyOn(rootLogger, 'info');
     try {
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       expect(errorSpy).not.toHaveBeenCalled();
       expect(infoSpy.mock.calls.some((call) => String(call[1]).includes('initialPromptDelivered not saved'))).toBe(true);
@@ -204,7 +204,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
     const { manager, executeHookCommand, resolveHook } = await setup();
     const session = await createSession(manager);
     const agent = workerOfType(session, 'agent');
-    const pause = manager.pauseSession(session.id);
+    const pause = manager.pauseSession(session.id, 'user');
     await hookStarted(executeHookCommand);
     expect(manager.isPausing(session.id)).toBe(true);
     const spawnsBefore = ptyFactory.instances.length;
@@ -216,16 +216,15 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
     await pause;
   });
 
-  it('createWorker, getAvailableWorker and both restart entry points reject with SessionPausingError', async () => {
+  it('createWorker and both restart entry points reject with SessionPausingError', async () => {
     const { manager, executeHookCommand, resolveHook } = await setup();
     const session = await createSession(manager);
     const agent = workerOfType(session, 'agent');
-    const pause = manager.pauseSession(session.id);
+    const pause = manager.pauseSession(session.id, 'user');
     await hookStarted(executeHookCommand);
     const spawnsBefore = ptyFactory.instances.length;
 
     await expect(manager.createWorker(session.id, { type: 'terminal', name: 'Shell' })).rejects.toBeInstanceOf(SessionPausingError);
-    await expect(manager.getAvailableWorker(session.id, agent.id)).rejects.toBeInstanceOf(SessionPausingError);
     await expect(manager.restartAgentWorker(session.id, agent.id, 'fresh')).rejects.toBeInstanceOf(SessionPausingError);
     await expect(
       manager.restartAgentWorkerAsEmbedded(session.id, agent.id, EMBEDDED_DEF.id),
@@ -240,7 +239,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
     const { manager, executeHookCommand, resolveHook } = await setup();
     const session = await createSession(manager, true);
     const embedded = workerOfType(session, 'embedded-agent');
-    const pause = manager.pauseSession(session.id);
+    const pause = manager.pauseSession(session.id, 'user');
     await hookStarted(executeHookCommand);
 
     await expect(manager.activateEmbeddedAgentWorker(session.id, embedded.id)).rejects.toBeInstanceOf(SessionPausingError);
@@ -331,7 +330,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
     );
     await held.reached();
 
-    const pause = manager.pauseSession(session.id);
+    const pause = manager.pauseSession(session.id, 'user');
     await hookStarted(executeHookCommand);
     resolveHook({ success: true });
     await pause;
@@ -355,7 +354,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
     );
     await held.reached();
 
-    const pause = manager.pauseSession(session.id);
+    const pause = manager.pauseSession(session.id, 'user');
     await hookStarted(executeHookCommand);
     expect(manager.isPausing(session.id)).toBe(true);
     const spawnsBefore = ptyFactory.instances.length;
@@ -393,7 +392,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
       const creation = create(manager, session.id);
       await held.reached();
 
-      const pause = manager.pauseSession(session.id);
+      const pause = manager.pauseSession(session.id, 'user');
       await hookStarted(executeHookCommand);
       resolveHook({ success: true });
       await pause;
@@ -457,7 +456,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
 
         let expected: typeof SessionPausingError | typeof SessionDeletingError;
         if (ending === 'pause') {
-          const pause = manager.pauseSession(session.id);
+          const pause = manager.pauseSession(session.id, 'user');
           await hookStarted(executeHookCommand);
           resolveHook({ success: true });
           await pause;
@@ -526,7 +525,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
     const { manager, executeHookCommand, resolveHook } = await setup();
     const session = await createSession(manager, true);
     const embedded = workerOfType(session, 'embedded-agent');
-    const pause = manager.pauseSession(session.id);
+    const pause = manager.pauseSession(session.id, 'user');
     await hookStarted(executeHookCommand);
 
     const result = await manager.deliverWorkerNotification(session.id, embedded.id, TIMER_PARAMS);
@@ -551,7 +550,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
       agentId: 'claude-code',
     });
     const idleAgent = workerOfType(idleSession, 'agent');
-    const pause = manager.pauseSession(pausingSession.id);
+    const pause = manager.pauseSession(pausingSession.id, 'user');
     await hookStarted(executeHookCommand);
     expect(manager.isPausing(idleSession.id)).toBe(false);
 
@@ -577,7 +576,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
     const session = await createSession(manager);
     const viewer = await manager.createWorker(session.id, { type: 'file-viewer' });
     const agent = workerOfType(session, 'agent');
-    const pause = manager.pauseSession(session.id);
+    const pause = manager.pauseSession(session.id, 'user');
     await hookStarted(executeHookCommand);
 
     const result = await manager.restartAllAgentWorkers({ kind: 'all' });
@@ -591,10 +590,10 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
   it('a second pauseSession joins the one in flight: same outcome, one hook run', async () => {
     const { manager, executeHookCommand, resolveHook } = await setup();
     const session = await createSession(manager);
-    const first = manager.pauseSession(session.id);
+    const first = manager.pauseSession(session.id, 'user');
     await hookStarted(executeHookCommand);
 
-    const second = manager.pauseSession(session.id);
+    const second = manager.pauseSession(session.id, 'user');
     resolveHook({ success: true, output: 'stopped' });
     const [firstOutcome, secondOutcome]: PauseSessionOutcome[] = await Promise.all([first, second]);
 
@@ -606,7 +605,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
   it('resumeSession during a pause returns the existing session and activates nothing', async () => {
     const { manager, executeHookCommand, resolveHook } = await setup();
     const session = await createSession(manager);
-    const pause = manager.pauseSession(session.id);
+    const pause = manager.pauseSession(session.id, 'user');
     await hookStarted(executeHookCommand);
     const spawnsBefore = ptyFactory.instances.length;
 
@@ -623,7 +622,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
     const { manager, executeHookCommand, resolveHook } = await setup();
     const session = await createSession(manager);
     const agent = workerOfType(session, 'agent');
-    const pause = manager.pauseSession(session.id);
+    const pause = manager.pauseSession(session.id, 'user');
     await hookStarted(executeHookCommand);
 
     resolveHook({ success: true });
@@ -640,7 +639,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
   it('a pause command that rejects still clears the guard and pauses the session', async () => {
     const { manager, executeHookCommand, rejectHook } = await setup();
     const session = await createSession(manager);
-    const pause = manager.pauseSession(session.id);
+    const pause = manager.pauseSession(session.id, 'user');
     await hookStarted(executeHookCommand);
 
     rejectHook(new Error('runner down'));
@@ -656,7 +655,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
     const session = await createSession(manager);
     const saveSpy = spyOn(manager.getSessionRepository(), 'save').mockRejectedValueOnce(new Error('disk full'));
     try {
-      const pause = manager.pauseSession(session.id);
+      const pause = manager.pauseSession(session.id, 'user');
       await hookStarted(executeHookCommand);
       expect(manager.isPausing(session.id)).toBe(true);
 
@@ -689,7 +688,7 @@ describe('SessionManager: a session that is pausing refuses worker activation', 
       const session = await createSession(manager);
 
       const startedAt = Date.now();
-      const outcome = await manager.pauseSession(session.id);
+      const outcome = await manager.pauseSession(session.id, 'user');
 
       expect(Date.now() - startedAt).toBeLessThan(2000);
       expect(outcome).toEqual({

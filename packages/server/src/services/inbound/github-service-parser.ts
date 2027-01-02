@@ -3,13 +3,29 @@ import type { InboundEventType, InboundSystemEvent } from '@agent-console/shared
 import * as v from 'valibot';
 import { createLogger } from '../../lib/logger.js';
 import { serverConfig } from '../../lib/server-config.js';
+import { classifyGitHubAuthor, isInsiderWorkflowRun, safeLogin } from './github-author-relation.js';
 import type { ServiceParser } from './service-parser.js';
 
 const logger = createLogger('github-service-parser');
 
 const RepositorySchema = v.object({
   full_name: v.string(),
+  private: v.nullish(v.boolean()),
 });
+
+// Who wrote a payload object's text. Optional throughout: a missing field must
+// not fail the parse, it makes the author an outsider.
+const authorEntries = {
+  author_association: v.nullish(v.string()),
+  user: v.nullish(v.object({
+    login: v.nullish(v.string()),
+    type: v.nullish(v.string()),
+  })),
+};
+
+const HeadRepositorySchema = v.nullish(v.object({
+  full_name: v.nullish(v.string()),
+}));
 
 const HeadRefSchema = v.nullish(v.object({
   ref: v.nullish(v.string()),
@@ -24,6 +40,7 @@ const WorkflowRunPayloadSchema = v.object({
     head_branch: v.nullish(v.string()),
     head_sha: v.nullish(v.string()),
     updated_at: v.nullish(v.string()),
+    head_repository: HeadRepositorySchema,
   }),
   repository: RepositorySchema,
 });
@@ -35,6 +52,7 @@ const IssueClosedPayloadSchema = v.object({
     title: v.string(),
     html_url: v.nullish(v.string()),
     updated_at: v.nullish(v.string()),
+    ...authorEntries,
   }),
   repository: RepositorySchema,
 });
@@ -47,6 +65,7 @@ const IssueOpenedPayloadSchema = v.object({
     html_url: v.nullish(v.string()),
     updated_at: v.nullish(v.string()),
     labels: v.array(v.object({ name: v.string() })),
+    ...authorEntries,
   }),
   repository: RepositorySchema,
 });
@@ -59,6 +78,7 @@ const IssueLabeledPayloadSchema = v.object({
     title: v.string(),
     html_url: v.nullish(v.string()),
     updated_at: v.nullish(v.string()),
+    ...authorEntries,
   }),
   repository: RepositorySchema,
 });
@@ -72,6 +92,7 @@ const PullRequestMergedPayloadSchema = v.object({
     html_url: v.nullish(v.string()),
     head: HeadRefSchema,
     merged_at: v.nullish(v.string()),
+    ...authorEntries,
   }),
   repository: RepositorySchema,
 });
@@ -85,13 +106,12 @@ const ReviewCommentPayloadSchema = v.object({
     original_line: v.nullish(v.number()),
     html_url: v.nullish(v.string()),
     created_at: v.nullish(v.string()),
-    user: v.nullish(v.object({
-      login: v.nullish(v.string()),
-    })),
+    ...authorEntries,
   }),
   pull_request: v.object({
     number: v.number(),
     head: HeadRefSchema,
+    ...authorEntries,
   }),
   repository: RepositorySchema,
 });
@@ -100,9 +120,7 @@ const PullRequestReviewPayloadSchema = v.object({
   action: v.literal('submitted'),
   review: v.object({
     state: v.literal('changes_requested'),
-    user: v.nullish(v.object({
-      login: v.nullish(v.string()),
-    })),
+    ...authorEntries,
     html_url: v.nullish(v.string()),
   }),
   pull_request: v.object({
@@ -123,15 +141,73 @@ const IssueCommentPayloadSchema = v.object({
     body: v.string(),
     html_url: v.nullish(v.string()),
     created_at: v.nullish(v.string()),
-    user: v.nullish(v.object({
-      login: v.nullish(v.string()),
-    })),
+    ...authorEntries,
   }),
   repository: RepositorySchema,
 });
 
 function truncate(value: string, maxLength: number): string {
   return value.length > maxLength ? `${value.slice(0, maxLength)}...` : value;
+}
+
+const NOT_A_MEMBER = 'author is not a repository member';
+
+const WORKFLOW_CONCLUSIONS: ReadonlySet<string> = new Set([
+  'success', 'failure', 'neutral', 'cancelled', 'skipped', 'timed_out', 'action_required', 'stale', 'startup_failure',
+]);
+
+function isInsiderAuthor(
+  author: { author_association?: string | null; user?: { type?: string | null } | null },
+  repository: { private?: boolean | null },
+): boolean {
+  return classifyGitHubAuthor({
+    association: author.author_association,
+    userType: author.user?.type,
+    repositoryPrivate: repository.private,
+  }) === 'insider';
+}
+
+const WorkflowRunRelationSchema = v.object({
+  repository: RepositorySchema,
+  workflow_run: v.object({ head_repository: HeadRepositorySchema }),
+});
+
+/**
+ * {@link isInsiderWorkflowRun} read from a raw `workflow_run` payload, for a
+ * consumer that rebuilds the summary after parsing. An unreadable payload is an
+ * outsider's.
+ */
+export function isInsiderWorkflowRunPayload(payload: unknown): boolean {
+  const result = v.safeParse(WorkflowRunRelationSchema, payload);
+  if (!result.success) return false;
+
+  const { repository, workflow_run: workflowRun } = result.output;
+  return isInsiderWorkflowRun({
+    repositoryPrivate: repository.private,
+    headRepositoryFullName: workflowRun.head_repository?.full_name,
+    repositoryFullName: repository.full_name,
+  });
+}
+
+/** `login` is the title's author, not whoever performed the action. */
+function titleWithheld(login: string | null | undefined): string {
+  return `(title withheld: author ${safeLogin(login)} is not a repository member)`;
+}
+
+function issueSummary(
+  issue: {
+    number: number;
+    title: string;
+    author_association?: string | null;
+    user?: { login?: string | null; type?: string | null } | null;
+  },
+  repository: { private?: boolean | null },
+  insiderHead: string,
+  outsiderHead: string,
+): string {
+  return isInsiderAuthor(issue, repository)
+    ? `Issue #${issue.number} ${insiderHead}: ${issue.title}`
+    : `Issue #${issue.number} ${outsiderHead} ${titleWithheld(issue.user?.login)}`;
 }
 
 export class GitHubServiceParser implements ServiceParser {
@@ -205,6 +281,14 @@ export class GitHubServiceParser implements ServiceParser {
 
     const { workflow_run: workflowRun, repository } = result.output;
     const eventType: InboundEventType = workflowRun.conclusion === 'success' ? 'ci:completed' : 'ci:failed';
+    const conclusion = WORKFLOW_CONCLUSIONS.has(workflowRun.conclusion) ? workflowRun.conclusion : 'unknown';
+    const summary = isInsiderWorkflowRun({
+      repositoryPrivate: repository.private,
+      headRepositoryFullName: workflowRun.head_repository?.full_name,
+      repositoryFullName: repository.full_name,
+    })
+      ? `${workflowRun.name} ${conclusion}`
+      : `CI run ${conclusion}`;
 
     return {
       type: eventType,
@@ -217,7 +301,7 @@ export class GitHubServiceParser implements ServiceParser {
         commitSha: workflowRun.head_sha ?? undefined,
       },
       payload: body,
-      summary: `${workflowRun.name} ${workflowRun.conclusion}`,
+      summary,
     };
   }
 
@@ -270,7 +354,7 @@ export class GitHubServiceParser implements ServiceParser {
         url: issue.html_url ?? undefined,
       },
       payload: body,
-      summary: `Issue #${issue.number} closed: ${issue.title}`,
+      summary: issueSummary(issue, repository, 'closed', 'closed'),
     };
   }
 
@@ -302,7 +386,12 @@ export class GitHubServiceParser implements ServiceParser {
         labels: labelNames,
       },
       payload: body,
-      summary: `Issue #${issue.number} opened with label '${labelNames[0]}': ${issue.title}`,
+      summary: issueSummary(
+        issue,
+        repository,
+        `opened with label '${truncate(labelNames[0], 100)}'`,
+        `labeled '${truncate(labelNames[0], 100)}'`,
+      ),
     };
   }
 
@@ -314,6 +403,7 @@ export class GitHubServiceParser implements ServiceParser {
     }
 
     const { label, issue, repository } = result.output;
+    const head = `labeled '${truncate(label.name, 100)}'`;
 
     return {
       type: 'issue:labeled',
@@ -327,7 +417,7 @@ export class GitHubServiceParser implements ServiceParser {
         labels: [label.name],
       },
       payload: body,
-      summary: `Issue #${issue.number} labeled '${label.name}': ${issue.title}`,
+      summary: issueSummary(issue, repository, head, head),
     };
   }
 
@@ -350,7 +440,9 @@ export class GitHubServiceParser implements ServiceParser {
         url: pr.html_url ?? undefined,
       },
       payload: body,
-      summary: `PR #${pr.number} merged: ${pr.title}`,
+      summary: isInsiderAuthor(pr, repository)
+        ? `PR #${pr.number} merged: ${pr.title}`
+        : `PR #${pr.number} merged ${titleWithheld(pr.user?.login)}`,
     };
   }
 
@@ -363,13 +455,14 @@ export class GitHubServiceParser implements ServiceParser {
 
     const { comment, pull_request: pr, repository } = result.output;
     const line = comment.line ?? comment.original_line ?? null;
-    const summary = buildReviewCommentSummary(
-      pr.number,
-      comment.body,
-      comment.user?.login ?? null,
-      comment.path ?? null,
+    // The path is the PR author's text; the body is the commenter's.
+    const summary = buildReviewCommentSummary({
+      prNumber: pr.number,
+      login: safeLogin(comment.user?.login),
+      path: isInsiderAuthor(pr, repository) ? (comment.path ?? null) : null,
       line,
-    );
+      body: isInsiderAuthor(comment, repository) ? comment.body : null,
+    });
 
     return {
       type: 'pr:review_comment',
@@ -393,7 +486,7 @@ export class GitHubServiceParser implements ServiceParser {
     }
 
     const { review, pull_request: pr, repository } = result.output;
-    const username = review.user?.login ?? 'unknown';
+    const line = `Changes requested on PR #${pr.number} by ${safeLogin(review.user?.login)}`;
 
     return {
       type: 'pr:changes_requested',
@@ -405,7 +498,7 @@ export class GitHubServiceParser implements ServiceParser {
         url: review.html_url ?? undefined,
       },
       payload: body,
-      summary: `Changes requested on PR #${pr.number} by ${truncate(username, 100)}`,
+      summary: isInsiderAuthor(review, repository) ? line : `${line} (${NOT_A_MEMBER})`,
     };
   }
 
@@ -417,7 +510,7 @@ export class GitHubServiceParser implements ServiceParser {
     }
 
     const { issue, comment, repository } = result.output;
-    const username = comment.user?.login ?? 'unknown';
+    const line = `Comment on PR #${issue.number} by ${safeLogin(comment.user?.login)}`;
 
     return {
       type: 'pr:comment',
@@ -428,27 +521,28 @@ export class GitHubServiceParser implements ServiceParser {
         url: comment.html_url ?? undefined,
       },
       payload: body,
-      summary: `Comment on PR #${issue.number} by ${truncate(username, 100)}: ${truncate(comment.body, 200)}`,
+      summary: isInsiderAuthor(comment, repository)
+        ? `${line}: ${truncate(comment.body, 200)}`
+        : `${line} (body withheld: ${NOT_A_MEMBER})`,
     };
   }
 }
 
-function buildReviewCommentSummary(
-  prNumber: number,
-  commentBody: string,
-  userLogin: string | null,
-  path: string | null,
-  line: number | null
-): string {
-  let result = `Review comment on PR #${prNumber}`;
+/** `path` and `body` are null when their author is not a member of the repository. */
+function buildReviewCommentSummary(comment: {
+  prNumber: number;
+  login: string;
+  path: string | null;
+  line: number | null;
+  body: string | null;
+}): string {
+  const { prNumber, login, path, line, body } = comment;
+  let result = `Review comment on PR #${prNumber} by ${login}`;
 
-  if (userLogin) {
-    result += ` by ${truncate(userLogin, 100)}`;
-  }
   if (path) {
     const location = line != null ? `${truncate(path, 200)}:${line}` : truncate(path, 200);
     result += ` (${location})`;
   }
 
-  return `${result}: ${truncate(commentBody, 200)}`;
+  return body === null ? `${result} (body withheld: ${NOT_A_MEMBER})` : `${result}: ${truncate(body, 200)}`;
 }

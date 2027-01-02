@@ -94,6 +94,7 @@ describe('Client-Server Boundary: artifact/bookmark realtime refresh triggers', 
     // (same field-for-field mapping from AppContext), so this test exercises
     // the actual production dependency composition, not a re-derived subset.
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager: ctx.sessionManager,
       repositoryManager: ctx.repositoryManager,
       agentManager: ctx.agentManager,

@@ -975,4 +975,55 @@ describe('SessionConverterService', () => {
       expect([persisted.isShared, persisted.prepareForConversion]).toEqual([true, null]);
     });
   });
+
+  describe('managedByConfig', () => {
+    it('is true on a managed session and absent otherwise, on both projections', () => {
+      const withSource = new SessionConverterService({ ...baseDeps, isManagedSession: (id) => id === 'session-m' });
+      const convert = (converter: SessionConverterService, id: string) => [
+        converter.toPublicSession(buildInternalWorktreeSession([], { id })),
+        converter.persistedToPublicSession(buildPersistedWorktreeSession({ id, serverPid: null })),
+      ];
+
+      for (const session of convert(withSource, 'session-m')) {
+        expect(session.managedByConfig).toBe(true);
+      }
+      for (const session of [...convert(withSource, 'session-by-hand'), ...convert(service, 'session-m')]) {
+        expect('managedByConfig' in session).toBe(false);
+      }
+    });
+  });
+
+  describe('while the server is stopping', () => {
+    const persisted: PersistedWorker[] = [
+      buildPersistedAgentWorker({ id: 'agent', pid: 11 }),
+      buildPersistedTerminalWorker({ id: 'terminal', pid: 12 }),
+      buildPersistedEmbeddedAgentWorker({ id: 'embedded', pid: 13 }),
+      buildPersistedGitDiffWorker({ id: 'diff' }),
+      buildPersistedFileViewerWorker({ id: 'viewer' }),
+    ];
+
+    function convert(isServerStopping: boolean) {
+      const stopping = new SessionConverterService({
+        ...baseDeps,
+        toPersistedWorker: (w) => persisted.find((p) => p.id === w.id)!,
+        isServerStopping: () => isServerStopping,
+      });
+      const session = buildInternalQuickSession(persisted.map((p) => buildInternalGitDiffWorker({ id: p.id })));
+      return [stopping.toPersistedSession(session), stopping.toPersistedSessionWithServerPid(session, 4242)];
+    }
+
+    it('persists no server pid and no worker pid, whatever server pid is asked for', () => {
+      for (const result of convert(true)) {
+        expect(result.serverPid).toBeNull();
+        expect(result.workers.map((w) => ('pid' in w ? w.pid : 'none'))).toEqual([null, null, null, 'none', 'none']);
+      }
+    });
+
+    it('keeps both otherwise', () => {
+      const [current, explicit] = convert(false);
+      expect(current!.serverPid).toBe(baseDeps.getServerPid());
+      expect(explicit!.serverPid).toBe(4242);
+      expect(explicit!.workers).toEqual(persisted);
+    });
+  });
 });

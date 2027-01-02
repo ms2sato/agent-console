@@ -22,6 +22,9 @@ import { SqliteUserRepository } from '../../repositories/sqlite-user-repository.
 import { SessionManager, type ExecuteHookCommand, type RestartAllAgentWorkersResult } from '../../services/session-manager.js';
 import type { RestartAllAgentsResponse } from '@agent-console/shared';
 import * as v from 'valibot';
+import * as fsPromises from 'fs/promises';
+import * as gitModule from '../../lib/git.js';
+import { DataIntegrityError } from '../../database/mappers.js';
 import { PauseSessionResponseSchema, SessionResponseSchema } from '@agent-console/shared';
 import { JsonSessionRepository } from '../../repositories/index.js';
 import { TEST_AUTH_USER } from '../../__tests__/test-utils.js';
@@ -42,6 +45,10 @@ type Equals<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B 
 export type _RestartAllAgentsResponseMatchesServerResult = Assert<
   Equals<RestartAllAgentsResponse, RestartAllAgentWorkersResult>
 >;
+
+import type { FolderCheck } from '../../lib/folder-check.js';
+
+const FS_ORIGINALS = { stat: fsPromises.stat, access: fsPromises.access };
 
 type HookResult = Awaited<ReturnType<ExecuteHookCommand>>;
 
@@ -342,7 +349,7 @@ describe('Sessions API - Pause/Resume', () => {
 
     it('resume omits the result key when no command ran', async () => {
       const session = await createWorktreeSession();
-      await sessionManager.pauseSession(session.id);
+      await sessionManager.pauseSession(session.id, 'user');
 
       const res = await app.request(`/api/sessions/${session.id}/resume`, { method: 'POST' });
 
@@ -350,6 +357,116 @@ describe('Sessions API - Pause/Resume', () => {
       const raw = (await res.json()) as Record<string, unknown>;
       expect(Object.keys(raw)).toEqual(['session']);
       v.parse(SessionResponseSchema, raw);
+    });
+  });
+
+  // ===========================================================================
+  // POST /api/sessions/:id/resume when the session does not come back
+  // ===========================================================================
+
+  describe('resume that does not happen', () => {
+    const REFUSAL = 'The value of extra contains a control character and cannot be used in the agent command.';
+
+    async function createPausedSession(agentId = 'claude-code'): Promise<string> {
+      const session = await sessionManager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'feature-branch',
+        agentId,
+      });
+      await sessionManager.pauseSession(session.id, 'user');
+      return session.id;
+    }
+
+    async function expectStillPaused(sessionId: string): Promise<void> {
+      expect(sessionManager.getSession(sessionId)).toBeUndefined();
+      expect((await sessionManager.getAllPausedSessions()).map((s) => s.id)).toEqual([sessionId]);
+    }
+
+    const resume = (sessionId: string) => app.request(`/api/sessions/${sessionId}/resume`, { method: 'POST' });
+
+    it('the pause route stores the pause as a person\'s', async () => {
+      const session = await sessionManager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'feature-branch',
+        agentId: 'claude-code',
+      });
+      const spy = spyOn(sessionManager, 'pauseSession');
+      try {
+        const res = await app.request(`/api/sessions/${session.id}/pause`, { method: 'POST' });
+
+        expect(res.status).toBe(200);
+        expect(spy.mock.calls[0]).toEqual([session.id, 'user']);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('answers a refused agent command with the status and body that creating a session gives', async () => {
+      // The refused value is in the continue template only, so creation succeeds.
+      const resumeRefused = await agentMgr.registerAgent({
+        name: 'refused-on-continue',
+        commandTemplate: 'run {{prompt}}',
+        continueTemplate: 'run {{extra:a\tb}}',
+      });
+      const createRefused = await agentMgr.registerAgent({
+        name: 'refused-on-create',
+        commandTemplate: 'run {{extra:a\tb}} {{prompt}}',
+      });
+      const sessionId = await createPausedSession(resumeRefused.id);
+
+      const created = await app.request('/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'quick', locationPath: '/test/path', agentId: createRefused.id }),
+      });
+      const res = await resume(sessionId);
+
+      const body = await res.json();
+      expect(body).toEqual({ error: REFUSAL });
+      expect(body).toEqual(await created.json());
+      expect(res.status).toBe(created.status);
+      await expectStillPaused(sessionId);
+    });
+
+    it('answers 500 session_start_failed when the terminal cannot start', async () => {
+      const sessionId = await createPausedSession();
+      ptyFactory.spawn.mockImplementationOnce(() => {
+        throw new Error('spawn failed at /secret/path');
+      });
+
+      const res = await resume(sessionId);
+
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({
+        error: 'The session could not be started. See the server log.',
+        code: 'session_start_failed',
+      });
+      await expectStillPaused(sessionId);
+    });
+
+    it('answers 409 session_busy while another operation holds the session', async () => {
+      const sessionId = await createPausedSession();
+      expect(sessionManager.acquireSessionLifecycleLock(sessionId)).toBe(true);
+
+      const res = await resume(sessionId);
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({
+        error: 'Another operation on this session is in progress. Try again shortly.',
+        code: 'session_busy',
+      });
+      await expectStillPaused(sessionId);
+    });
+
+    it('still answers 404 for an id with no session', async () => {
+      const res = await resume('non-existent-id');
+
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ error: 'Session not found' });
     });
   });
 
@@ -414,9 +531,190 @@ describe('Sessions API - Pause/Resume', () => {
     });
   });
 
+  describe('DELETE /api/sessions/:id/invalid', () => {
+    const DIR = '/test/path';
+    let registered: RepositoryManager;
+    let restores: Array<() => void>;
+
+    beforeEach(async () => {
+      restores = [];
+      const repositoryRepository = new SqliteRepositoryRepository(getDatabase());
+      await repositoryRepository.save({
+        id: 'repo-1',
+        name: 'test-repo',
+        path: '/test/repo',
+        createdAt: '2024-01-01T00:00:00.000Z',
+        orchestratorSessionIds: [],
+        clonedSourceRepoPath: null,
+      });
+      registered = await RepositoryManager.create({ repository: repositoryRepository, jobQueue: testJobQueue });
+      app = buildInvalidApp();
+      const branches = spyOn(gitModule, 'listLocalBranchesOrThrow').mockResolvedValue(['main', 'feature']);
+      restores.push(() => branches.mockRestore());
+    });
+
+    afterEach(() => {
+      for (const restore of restores) restore();
+    });
+
+    function buildInvalidApp(): Hono<AppBindings> {
+      const hono = new Hono<AppBindings>();
+      hono.use('*', async (c, next) => {
+        c.set('appContext', asAppContext({ sessionManager, repositoryManager: registered }));
+        await next();
+      });
+      hono.onError(onApiError);
+      hono.route('/api', api);
+      return hono;
+    }
+
+    async function seed(locationPath: string, branch: string): Promise<string> {
+      const id = `invalid-${branch}`;
+      await sessionManager.getSessionRepository().save({
+        id,
+        type: 'worktree',
+        locationPath,
+        repositoryId: 'repo-1',
+        worktreeId: branch,
+        workers: [],
+        serverPid: process.pid,
+        createdAt: '2024-01-01T00:00:00.000Z',
+      });
+      return id;
+    }
+
+    function failFs(method: 'stat' | 'access', failingPath: string): void {
+      expect(fsPromises[method]).toBe(FS_ORIGINALS[method]);
+      const original = FS_ORIGINALS[method] as (...args: unknown[]) => Promise<never>;
+      const spy = spyOn(fsPromises, method).mockImplementation((async (...args: unknown[]) => {
+        if (args[0] === failingPath) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        return original(...args);
+      }) as never);
+      restores.push(() => {
+        spy.mockRestore();
+        expect(fsPromises[method]).toBe(FS_ORIGINALS[method]);
+      });
+    }
+
+    async function expectRefused(id: string): Promise<void> {
+      const res = await app.request(`/api/sessions/${id}/invalid`, { method: 'DELETE' });
+
+      expect(res.status).toBe(409);
+      expect(await res.text()).toContain('This session is not invalid. Use the normal delete.');
+    }
+
+    async function expectStillThere(id: string): Promise<void> {
+      expect(await sessionManager.getSessionRepository().findById(id)).not.toBeNull();
+    }
+
+    beforeEach(async () => {
+      await fsPromises.mkdir(`${DIR}/.git`, { recursive: true });
+    });
+
+    it('answers 409 for a valid session and keeps it', async () => {
+      const id = await seed(DIR, 'feature');
+
+      await expectRefused(id);
+      await expectStillThere(id);
+    });
+
+    it('answers 409 for a branch-only finding and keeps the session', async () => {
+      const id = await seed(DIR, 'gone');
+
+      await expectRefused(id);
+      await expectStillThere(id);
+    });
+
+    it('answers 409 when the directory check could not run', async () => {
+      const id = await seed(DIR, 'feature');
+      failFs('stat', DIR);
+
+      await expectRefused(id);
+      await expectStillThere(id);
+    });
+
+    it('answers 409 when the .git check could not run', async () => {
+      const id = await seed(DIR, 'feature');
+      failFs('access', `${DIR}/.git`);
+
+      await expectRefused(id);
+      await expectStillThere(id);
+    });
+
+    it('answers 409 for a row that cannot be read', async () => {
+      const find = spyOn(sessionManager.getSessionRepository(), 'findById').mockRejectedValue(
+        new DataIntegrityError('session', 'unreadable', 'type'),
+      );
+      restores.push(() => find.mockRestore());
+
+      await expectRefused('unreadable');
+    });
+
+    it('deletes a session whose directory is gone', async () => {
+      const id = await seed('/test/removed', 'feature');
+
+      const res = await app.request(`/api/sessions/${id}/invalid`, { method: 'DELETE' });
+
+      expect(res.status).toBe(200);
+      expect(await sessionManager.getSessionRepository().findById(id)).toBeNull();
+    });
+
+    it('answers 404 for an unknown id', async () => {
+      const res = await app.request('/api/sessions/non-existent-id/invalid', { method: 'DELETE' });
+
+      expect(res.status).toBe(404);
+    });
+  });
+
   // ===========================================================================
   // POST /api/sessions/:id/resume
   // ===========================================================================
+
+  describe('PATCH /api/sessions/:id while a resume command is still running', () => {
+    it('answers 409 with the busy text', async () => {
+      let finish!: (result: HookResult) => void;
+      const executeHookCommand = mock<ExecuteHookCommand>(
+        () =>
+          new Promise<HookResult>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const heldManager = await buildSessionManager({
+        repositoryEnvLookup: {
+          getRepositoryInfo: () => ({ name: 'test-repo', path: '/test/repo', resumeCommand: 'docker compose start' }),
+          getWorktreeIndexNumber: async () => 0,
+        },
+        executeHookCommand,
+      });
+      const heldApp = buildApp(heldManager);
+      const session = await heldManager.createSession({
+        type: 'worktree',
+        locationPath: '/test/path',
+        repositoryId: 'repo-1',
+        worktreeId: 'feature-branch',
+        agentId: 'claude-code',
+      });
+      await heldManager.pauseSession(session.id, 'user');
+      const resuming = heldApp.request(`/api/sessions/${session.id}/resume`, { method: 'POST' });
+      for (let i = 0; i < 400 && executeHookCommand.mock.calls.length === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(executeHookCommand).toHaveBeenCalledTimes(1);
+
+      const res = await heldApp.request(`/api/sessions/${session.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'new title' }),
+      });
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({
+        error: `Session ${session.id} is busy with another request: a resume is in progress. Try again once it finishes.`,
+      });
+      finish({ success: true });
+      expect((await resuming).status).toBe(200);
+    });
+  });
 
   describe('POST /api/sessions/:id/resume', () => {
     it('should return 404 for non-existent session', async () => {
@@ -441,7 +739,7 @@ describe('Sessions API - Pause/Resume', () => {
       });
       const sessionId = session.id;
 
-      await sessionManager.pauseSession(sessionId);
+      await sessionManager.pauseSession(sessionId, 'user');
 
       // Verify session is not in memory
       expect(sessionManager.getSession(sessionId)).toBeUndefined();
@@ -482,6 +780,41 @@ describe('Sessions API - Pause/Resume', () => {
       const body = (await res.json()) as { session: { id: string } };
       expect(body.session.id).toBe(session.id);
     });
+
+    for (const [folder, code, message] of [
+      [
+        { outcome: 'missing' },
+        'session_folder_missing',
+        "This session's folder was not found. Put it back, then resume again.",
+      ],
+      [
+        { outcome: 'unknown', code: 'EACCES' },
+        'session_folder_unreadable',
+        "This session's folder could not be read (EACCES). Fix the access, then resume again.",
+      ],
+    ] as const) {
+      it(`should return 409 with code=${code} and leave the session paused`, async () => {
+        let current: FolderCheck = { outcome: 'ok' };
+        const manager = await buildSessionManager({ checkFolder: async () => current });
+        const session = await manager.createSession({
+          type: 'worktree',
+          locationPath: '/test/path',
+          repositoryId: 'repo-1',
+          worktreeId: 'feature-branch',
+          agentId: 'claude-code',
+        });
+        await manager.pauseSession(session.id, 'user');
+        const before = await manager.getSessionRepository().findById(session.id);
+        current = folder;
+
+        const res = await buildApp(manager).request(`/api/sessions/${session.id}/resume`, { method: 'POST' });
+
+        expect(res.status).toBe(409);
+        expect(await res.json()).toEqual({ error: message, code });
+        expect(await manager.getSessionRepository().findById(session.id)).toEqual(before);
+        expect(manager.getSession(session.id)).toBeUndefined();
+      });
+    }
 
     it('should return 409 with code=session_orphaned when session is orphaned', async () => {
       // Seed an orphaned persisted session directly — no in-memory entry.

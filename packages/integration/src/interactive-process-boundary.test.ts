@@ -177,6 +177,7 @@ describe('Interactive Process MCP boundary: shared type contract', () => {
     );
 
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager: await RepositoryManager.create({ jobQueue: testJobQueue }),
       agentManager,
@@ -513,6 +514,7 @@ describe('Interactive Process MCP boundary: embedded-agent target', () => {
     );
 
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager: await RepositoryManager.create({ jobQueue: testJobQueue }),
       agentManager,
@@ -581,6 +583,8 @@ describe('Interactive Process MCP boundary: embedded-agent target', () => {
 
     await sessionManager.activateEmbeddedAgentWorker(session.id, workerId);
     expect(fake.captured.length).toBe(1);
+    // Only an `idle` after `ready` ends a turn.
+    fake.pushStdout(`${JSON.stringify({ v: 1, type: 'ready' })}\n`);
 
     return { sessionId: session.id, workerId };
   }

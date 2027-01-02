@@ -409,7 +409,7 @@ describe('JsonSessionRepository', () => {
         initialPrompt: 'Updated Prompt',
         locationPath: '/updated/path',
         worktreeId: 'feature-branch',
-        pausedAt: '2024-01-01T00:00:00.000Z',
+        pause: { pausedAt: '2024-01-01T00:00:00.000Z', origin: 'user' },
       });
 
       expect(result).toBe(true);
@@ -422,6 +422,70 @@ describe('JsonSessionRepository', () => {
       if (reloaded?.type === 'worktree') {
         expect(reloaded.worktreeId).toBe('feature-branch');
       }
+    });
+
+    for (const [name, stored, found, kept] of [
+      ['a row with no pause, none found', undefined, null, false],
+      ['a row with no pause, one found', undefined, '2025-01-01T00:00:00.000Z', false],
+      ['a row that still holds the pause found', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z', false],
+      ['a row paused anew, another found', '2025-02-02T00:00:00.000Z', '2025-01-01T00:00:00.000Z', true],
+      ['a row paused anew, none found', '2025-02-02T00:00:00.000Z', null, true],
+    ] as const) {
+      it(`restorePause on ${name} ${kept ? 'keeps that pause' : 'writes the pause'}`, async () => {
+        await repository.save(
+          buildPersistedQuickSession({
+            id: 'restored',
+            serverPid: 4242,
+            ...(stored && { pausedAt: stored, pausedOrigin: 'user' as const }),
+          }),
+        );
+        const pause = { pausedAt: '2025-03-03T00:00:00.000Z', origin: 'server' as const };
+
+        expect(await repository.restorePause('restored', found, pause)).toBe(true);
+
+        const row = await repository.findById('restored');
+        expect(row?.serverPid).toBeUndefined();
+        expect([row?.pausedAt, row?.pausedOrigin]).toEqual(
+          kept ? [stored, 'user'] : [pause.pausedAt, pause.origin],
+        );
+      });
+    }
+
+    it('setPauseOrigin changes who paused, over the pause named and no other', async () => {
+      const pausedAt = '2025-01-01T00:00:00.000Z';
+      await repository.save(
+        buildPersistedQuickSession({ id: 'joined', serverPid: 4242, pausedAt, pausedOrigin: 'server' }),
+      );
+      await repository.save(buildPersistedQuickSession({ id: 'running', serverPid: 4242 }));
+
+      expect(await repository.setPauseOrigin('joined', '2024-01-01T00:00:00.000Z', 'user')).toBe(false);
+      expect(await repository.setPauseOrigin('running', pausedAt, 'user')).toBe(false);
+      expect(await repository.setPauseOrigin('non-existent', pausedAt, 'user')).toBe(false);
+      expect((await repository.findById('joined'))?.pausedOrigin).toBe('server');
+      const running = await repository.findById('running');
+      expect([running?.serverPid, running?.pausedAt, running?.pausedOrigin]).toEqual([4242, undefined, undefined]);
+
+      expect(await repository.setPauseOrigin('joined', pausedAt, 'user')).toBe(true);
+      const row = await repository.findById('joined');
+      expect([row?.serverPid, row?.pausedAt, row?.pausedOrigin]).toEqual([4242, pausedAt, 'user']);
+    });
+
+    it('restorePause answers false for a session that is not there', async () => {
+      const pause = { pausedAt: '2025-03-03T00:00:00.000Z', origin: 'server' as const };
+
+      expect(await repository.restorePause('non-existent', null, pause)).toBe(false);
+    });
+
+    it('stores no origin without a pause time, and clears both together', async () => {
+      await repository.save(buildPersistedQuickSession({ id: 'stray', pausedOrigin: 'server' }));
+      expect((await repository.findById('stray'))?.pausedOrigin).toBeUndefined();
+
+      await repository.update('stray', { pause: { pausedAt: '2025-01-01T00:00:00.000Z', origin: 'user' } });
+      await repository.update('stray', { pause: null });
+
+      const cleared = await repository.findById('stray');
+      expect(cleared?.pausedAt).toBeUndefined();
+      expect(cleared?.pausedOrigin).toBeUndefined();
     });
 
     it('should not set worktreeId on a quick session', async () => {
@@ -478,10 +542,12 @@ describe('JsonSessionRepository', () => {
         initialPrompt: 'Full Update Prompt',
         locationPath: '/full/update/path',
         worktreeId: 'full-update-worktree',
-        pausedAt: '2025-01-01T00:00:00.000Z',
+        pause: { pausedAt: '2025-01-01T00:00:00.000Z', origin: 'server' },
         recoveryState: 'orphaned',
         orphanedAt: 1700000000000,
         orphanedReason: 'full_update_test',
+        parentSessionId: 'full-update-parent-session',
+        parentWorkerId: 'full-update-parent-worker',
       } satisfies Required<SessionUpdateFields>;
 
       const testSessions = [buildPersistedWorktreeSession({ id: 'full-coverage-session' })];
@@ -496,9 +562,12 @@ describe('JsonSessionRepository', () => {
       // narrowing to that one concrete union member is a legitimate
       // single-step assertion (no `unknown` bridge needed).
       const reloadedWorktreeSession = reloaded as PersistedWorktreeSession;
-      for (const key of Object.keys(FULL_UPDATE) as Array<keyof typeof FULL_UPDATE>) {
-        expect(reloadedWorktreeSession[key]).toBe(FULL_UPDATE[key]);
+      const { pause, ...plain } = FULL_UPDATE;
+      for (const key of Object.keys(plain) as Array<keyof typeof plain>) {
+        expect(reloadedWorktreeSession[key]).toBe(plain[key]);
       }
+      expect(reloadedWorktreeSession.pausedAt).toBe(pause.pausedAt);
+      expect(reloadedWorktreeSession.pausedOrigin).toBe(pause.origin);
     });
   });
 

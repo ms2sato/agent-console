@@ -23,26 +23,37 @@ import {
 } from '@agent-console/shared';
 import type { PausedSession } from '@agent-console/shared';
 import type {
+  PauseOrigin,
   PersistedSession,
 } from '../repositories/persisted-types.js';
 import type {
   InternalWorker,
   InternalAgentWorker,
-  InternalPtyWorker,
   WorkerCallbacks,
   RestoreInfo,
 } from './worker-types.js';
 import type { InternalSession, SessionCreationContext } from './internal-types.js';
-import { WorkerManager, type InputOrigin } from './worker-manager.js';
+import { WorkerManager, nullIfSuperseded, type AgentExit, type InputOrigin } from './worker-manager.js';
+import { unknownConversationExistence, type AskConversationExistence } from './agents/conversation-existence.js';
+import { raceWithTimeout } from '../lib/race-with-timeout.js';
+import {
+  supportsCurrentConversation,
+  unsupportedCurrentConversation,
+  type AskCurrentConversation,
+  type CurrentConversation,
+} from './agents/current-conversation.js';
 import { WorkerLifecycleManager, type RestoreWorkerResult } from './worker-lifecycle-manager.js';
+import type { UnexpectedAgentExit } from './bootstrap/agent-exit-relay.js';
+import type { ManagedStartState, ManagedSessionState, ManagedFolderState } from './bootstrap/managed-session-keeper.js';
 import type { ConversionPrepareState } from './conversion-prepare-state.js';
 import type { ConversionPrepareService } from './conversion-prepare-service.js';
 import {
   EmbeddedAgentWorkerService,
   EmbeddedMessageDeliveryError,
+  AGENT_STOPPING_MESSAGE,
   type SendUserMessageResult,
 } from './embedded-agent-worker-service.js';
-import type { SpawnAsUserFn, runAsUser } from './privilege-elevation.js';
+import { spawnAsUser, type SpawnAsUserFn, type runAsUser } from './privilege-elevation.js';
 import type { EnsureMemoryDirFn } from '../lib/memory-dir.js';
 import type { LookupOsUserFn } from './os-user-lookup.js';
 import type { sweepOrphanProcesses } from './orphan-process-sweeper.js';
@@ -60,11 +71,13 @@ import {
   SessionDeletingError,
   SessionLifecycleBusyError,
   SessionPausingError,
+  ServerStoppingError,
   WorkerRestartInProgressError,
 } from '../lib/errors.js';
 import { canOperateSession } from '../lib/session-access.js';
 import type { NotificationManager } from './notifications/notification-manager.js';
 import { filterRepositoryEnvVars } from './env-filter.js';
+import { checkFolder, folderCheckerFrom, type FolderChecker } from '../lib/folder-check.js';
 import { parseEnvVars } from '../lib/env-parser.js';
 import { substituteVariables } from '../lib/template-variables.js';
 import { getConfigDir, getServerPid } from '../lib/config.js';
@@ -72,8 +85,12 @@ import { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
 import { writeFileInTrustedDir } from '../lib/trusted-file-write.js';
 import { composeDeferredReadMore, composePausedDigest, toPausedDigestEntry, type PausedDigestEntry } from '../lib/paused-digest.js';
 import { ConversionHoldRefusedError, ConversionTrustHolds, type ConversionTrustHoldSeams, type RestartMark, SUBMIT_SETTLE_MS } from './conversion-trust-hold.js';
+import { StartupQuestionTodo } from './startup-question-todo.js';
+import { AgentWaitingLog } from './agent-waiting-log.js';
 import { SENDER as CONVERSION_SENDER } from './conversion-message-queue.js';
-import { PAUSE_DISPOSITION, REFUSAL_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, NOTIFICATION_IDLE_GATE_DEFAULTS } from './pause-disposition.js';
+import { msUntilReady, underFloor, type ReadinessRule } from './worker-readiness.js';
+import { PAUSE_DISPOSITION, REFUSAL_DISPOSITION, MAX_DEFERRED_NOTIFICATIONS_PER_SESSION, NOTIFICATION_IDLE_GATE_DEFAULTS, NOTIFICATION_ENTER_DEFAULTS } from './pause-disposition.js';
+import { enterAfterTextSettled, type NotificationEnterTiming } from '../lib/enter-after-text-settled.js';
 import {
   NotificationOutbox,
   newDeferredRow,
@@ -85,11 +102,9 @@ import {
 import type { DeferredWorkerNotificationRecord, DeferredWorkerNotificationRepository } from '../repositories/deferred-worker-notification-repository.js';
 import { SqliteDeferredWorkerNotificationRepository } from '../repositories/sqlite-deferred-worker-notification-repository.js';
 import {
-  writePtyNotification,
-  NOTIFICATION_ENTER_DELAY_MS,
+  buildPtyNotificationText,
   buildReplyInstructions,
   type PtyNotificationParams,
-  type WritePtyNotificationParams,
 } from '../lib/pty-notification.js';
 import {
   computeSessionDataBaseDir,
@@ -97,7 +112,8 @@ import {
   isValidSlug,
   resolveSessionScopePayload,
 } from '../lib/session-data-path.js';
-import { RepositoryNotFoundError, ValidationError } from '../lib/errors.js';
+import { ApiError, RepositoryNotFoundError, ValidationError } from '../lib/errors.js';
+import { TemplateExpansionError } from '../lib/template.js';
 import type { UserMode, assertSpawnCwdExists } from './user-mode.js';
 import {
   getCurrentBranch as gitGetCurrentBranch,
@@ -121,20 +137,26 @@ import { resolveSpawnUsername } from './resolve-spawn-username.js';
 import { resolveDisableClaudeAiConnectors } from './resolve-disable-claude-ai-connectors.js';
 import type { JobQueue } from '../jobs/index.js';
 import { SessionInitializationService } from './session-initialization-service.js';
+import type { RunEnvironment } from '../lib/run-identity.js';
 import { SessionDeletionService } from './session-deletion-service.js';
 import {
   SessionPauseResumeService,
   type PauseSessionOutcome,
   type ResumeSessionOutcome,
+  type PauseOptions,
 } from './session-pause-resume-service.js';
 import { SessionSaveGate } from './session-save-gate.js';
 import type { WorktreeService } from './worktree-service.js';
 import { hookCallerContextFromOriginSession } from './caller-command-execution.js';
 import { sessionSettingsSubject, type SandboxSettingsCheck } from './sandbox-settings-check.js';
-import { SessionConverterService, type SharedAccountLookup } from './session-converter-service.js';
+import { SessionConverterService, type IsManagedSession, type SharedAccountLookup } from './session-converter-service.js';
 import { NULL_USERNAME_LOOKUP, type UsernameLookup, UsernameLookupService } from './username-lookup.js';
 import type { RepositoryLookup, RepositoryEnvLookup } from './repository-lookup-types.js';
-import type { StartupIntentPreference } from './startup-intent.js';
+import {
+  isFreshStartSdkSessionId,
+  isInitialPromptUnreceived,
+  type StartupIntentPreference,
+} from './startup-intent.js';
 import {
   resolveEffectiveModelParams,
   validateEmbeddedAgentParameterOverride,
@@ -147,6 +169,7 @@ import {
   validateTerminalAgentParameters,
   type TerminalAgentParameterPatch,
 } from './terminal-agent-model-params.js';
+import { CurrentConversationPoll, type StartCurrentConversationPoll } from './current-conversation-poll.js';
 import { registerLiveSessionManager, unregisterLiveSessionManager } from './live-session-managers.js';
 
 /**
@@ -168,10 +191,11 @@ export type WorkerNotificationFailureReason =
 
 export type WorkerNotificationResult =
   /**
-   * `deferred: true`: the session is paused or pausing and the notification was stored for the resume digest.
+   * `deferred`: the notification was stored instead of attempted. `'paused'`: the session is paused or pausing,
+   * and it waits for a resume. `'held'`: the worker is held for a conversion or restarting.
    * `queued: true`: the live worker did not take it yet; it is recorded and the outbox retries it.
    */
-  | { ok: true; deferred?: true; queued?: true }
+  | { ok: true; deferred?: 'paused' | 'held'; queued?: true }
   | { ok: false; error: string; reason: WorkerNotificationFailureReason };
 
 export interface WebSocketCallbacks {
@@ -265,24 +289,31 @@ async function defaultPathExists(path: string): Promise<boolean> {
 }
 
 /**
- * Agent-worker readiness gate constants (see {@link SessionManager.waitForWorkerReady}).
- * The floor must stay well above the shell's echo of the typed command and below the
- * agent's first frame; the settle window must exceed the longest silent pause a
- * starting TUI makes. Revisit together with a shared "TUI at prompt" detector.
+ * Agent-worker readiness gate constants (the rule is {@link msUntilReady}).
+ * The floor is only a fast path, between the shell's echo of the typed command and an
+ * agent's first screen. Measured on 2026-12-27 at 120x30: 217 bytes for the echo alone;
+ * 1850 for a logged-in Claude Code at its prompt, 1952 and 1962 logged out, 1363 for its
+ * folder-trust question. An agent under the floor is ready after the longer quiet time.
+ * Revisit together with a shared "TUI at prompt" detector.
  */
-export const WORKER_READY_MIN_OUTPUT_BYTES = 2048;
+export const WORKER_READY_MIN_OUTPUT_BYTES = 1024;
 export const WORKER_READY_SETTLE_MS = 3000;
+export const WORKER_READY_QUIET_UNDER_FLOOR_MS = 10_000;
 export const WORKER_READY_CAP_MS = 60_000;
 
-export interface WorkerReadinessConfig {
-  minOutputBytes: number;
-  settleMs: number;
+export interface WorkerReadinessConfig extends ReadinessRule {
   capMs: number;
 }
 
+const CURRENT_CONVERSATION_TIMEOUT_MS = 5_000;
+
 interface SessionManagerOptions {
   userMode: UserMode;
+  /** Told of every unexpected exit of a terminal agent, from before the automatic resume on. */
+  onUnexpectedAgentExit?: (exit: UnexpectedAgentExit) => void;
   pathExists?: (path: string) => Promise<boolean>;
+  /** Folder check for server start and resume. Defaults to `pathExists` when that is injected. */
+  checkFolder?: FolderChecker;
   sessionRepository: SessionRepository;
   jobQueue?: JobQueue | null;
   /**
@@ -304,8 +335,14 @@ interface SessionManagerOptions {
   notificationRetry?: NotificationRetryOptions;
   /** Overrides for the notification idle gate's timing; production uses `NOTIFICATION_IDLE_GATE_DEFAULTS`. */
   notificationIdleGate?: Partial<NotificationIdleGateOptions>;
+  /** Overrides for when a notice's Enter is written; production uses `NOTIFICATION_ENTER_DEFAULTS`. */
+  notificationEnter?: Partial<NotificationEnterTiming>;
   /** Overrides for how a held conversion message looks at the CLI; production uses the defaults. */
   conversionTrustHold?: ConversionTrustHoldSeams;
+  /** Which sessions the bootstrap config declares; none when omitted. */
+  isManagedSession?: IsManagedSession;
+  /** Told of an agent that has waited a minute at a question it asks on start-up. */
+  onStartupQuestionWaiting?: (sessionId: string, workerId: string) => void;
   /**
    * Human TODO list repository. Session deletion withdraws the session's open
    * session-scoped items through it. Optional: callers that never hold TODO items omit it.
@@ -420,6 +457,20 @@ interface SessionManagerOptions {
    */
   assertSpawnCwdFn?: typeof assertSpawnCwdExists;
   /**
+   * Answers "does this worker's conversation exist on the agent's side". `createAppContext` passes
+   * the real reader, which spawns a PTY and reads the agent's own record; absent, the answer is
+   * always unknown.
+   */
+  askConversationExistence?: AskConversationExistence;
+  /** Which conversation a terminal agent is in; asked before its terminal is stopped. */
+  askCurrentConversation?: AskCurrentConversation;
+  /** Bound of building that question and getting its answer; production uses the default. */
+  currentConversationTimeoutMs?: number;
+  /** How often running workers are asked; production uses the default. */
+  currentConversationPollIntervalMs?: number;
+  /** Test seam for that timer. */
+  startCurrentConversationPoll?: StartCurrentConversationPoll;
+  /**
    * Test seam for the SESSION_ID marker orphan-process sweep. Defaults to
    * the real `sweepOrphanProcesses`. Threaded through
    * to `SessionInitializationService`, mirroring `spawnAsUserFn` above --
@@ -429,6 +480,13 @@ interface SessionManagerOptions {
    * cleanup that want to avoid that real spawn should inject a fake here.
    */
   sweepOrphanProcessesImpl?: typeof sweepOrphanProcesses;
+  /**
+   * Run identity and process facts for the startup stored-pid decisions
+   * (`SessionInitializationService`). `createAppContext` passes the real one;
+   * absent, the identity counts as unknown and nothing reads `/proc` or writes
+   * the run record.
+   */
+  runEnvironment?: RunEnvironment;
   /** User repository for resolving createdBy → username for PTY spawning */
   userRepository?: UserRepository;
   notificationManager?: NotificationManager | null;
@@ -523,6 +581,9 @@ function isPausedRow(persisted: PersistedSession): boolean {
   return (persisted.serverPid === null || persisted.serverPid === undefined) && persisted.recoveryState !== 'orphaned';
 }
 
+/** Whose pause stands when several join one: a person's over an agent's, an agent's over the server's. */
+const PAUSE_ORIGIN_RANK: Record<PauseOrigin, number> = { server: 0, agent: 1, user: 2 };
+
 /** Write the read-more file atomically, creating its directory through the trusted-dir walker. */
 async function writeDeferredReadMore(resolver: SessionDataPathResolver, filePath: string, content: string): Promise<void> {
   await writeFileInTrustedDir(resolver.getTrustedRoot(), filePath, content);
@@ -542,11 +603,13 @@ export class SessionManager {
    * path that would re-activate a worker can refuse while the session is still
    * in memory with its PTYs cleared.
    */
-  private readonly pausing = new Map<string, Promise<PauseSessionOutcome>>();
+  private readonly pausing = new Map<string, { outcome: Promise<PauseSessionOutcome>; origin: PauseOrigin }>();
   /** Sessions whose deletion is in flight (set before the deletion service's first statement). */
   private readonly deleting = new Map<string, DeletionInFlight>();
   private webSocketCallbacks: WebSocketCallbacks | null = null;
   private readonly conversionHolds: ConversionTrustHolds | null;
+  private readonly startupQuestionTodo: StartupQuestionTodo;
+  private readonly agentWaitingLog: AgentWaitingLog;
   private workerManager: WorkerManager;
   private workerLifecycleManager: WorkerLifecycleManager;
   private embeddedAgentWorkerService: EmbeddedAgentWorkerService;
@@ -574,7 +637,12 @@ export class SessionManager {
   private readonly submitSettleMs: number;
   private globalWorkerExitCallback?: (sessionId: string, workerId: string, exitCode: number, reason: ExitReason) => void;
   private messageService = new MessageService();
+  private readonly askConversationExistence: AskConversationExistence;
+  private readonly askCurrentConversation: AskCurrentConversation;
+  private readonly currentConversationTimeoutMs: number;
+  private readonly currentConversationPoll: CurrentConversationPoll<InternalSession>;
   private pathExists: (path: string) => Promise<boolean>;
+  private checkFolder: FolderChecker;
   private sessionRepository: SessionRepository;
   private userRepository: UserRepository | null = null;
   private jobQueue: JobQueue | null = null;
@@ -582,6 +650,9 @@ export class SessionManager {
   private deferredNotificationRepository: DeferredWorkerNotificationRepository | null = null;
   /** Records and retries a live delivery a worker refused. Null without a store: deliveries are attempted once, as before. */
   private notificationOutbox: NotificationOutbox | null = null;
+  private readonly enterTiming: NotificationEnterTiming;
+  /** The Enters still to be written after a notice's text. */
+  private readonly pendingEnters = new Set<{ workerId: string; written: Promise<boolean>; cancel: () => void }>();
   /**
    * Sessions whose resume has put the session object in memory but whose deferred rows are not flushed yet. The
    * outbox must not drain: what was stored before belongs to the digest and goes first. Keyed by the session object,
@@ -592,6 +663,8 @@ export class SessionManager {
   /** The agent terminals whose agent has started (see {@link onPtyAttached}); keyed by the PTY itself. */
   private readonly readyAgentPtys = new WeakSet<object>();
   private readonly waitingAgentPtys = new WeakSet<object>();
+  /** Terminals already logged as ready under the output floor. */
+  private readonly underFloorLoggedPtys = new WeakSet<object>();
   /** The agent workers whose terminal shows a question or a permission prompt. */
   private readonly askingAgentWorkers = new WeakSet<object>();
   /** When each agent worker last left `asking`: the bound of a held notice counts from it. */
@@ -607,7 +680,6 @@ export class SessionManager {
   private disposed = false;
   private todoRepository: TodoRepository | null = null;
   private notificationManager: NotificationManager | null = null;
-  private workerOutputFileManager: WorkerOutputFileManager;
   private interSessionMessageService: InterSessionMessageService;
   private memoService: MemoService;
   private ptyMessageInjectionService: PtyMessageInjectionService;
@@ -620,6 +692,8 @@ export class SessionManager {
   private sharedAccountLookup: SharedAccountLookup;
   private timerCleanupCallback?: (sessionId: string) => void;
   private pauseParticipants = new Map<string, PauseParticipant>();
+  private readonly sessionDeletedListeners: ((sessionId: string) => void)[] = [];
+  private readonly onUnexpectedAgentExit: ((exit: UnexpectedAgentExit) => void) | undefined;
   private conditionalWakeupCleanupCallback?: (sessionId: string) => Promise<void>;
   private persistedTimerCleanupCallback?: (sessionId: string) => Promise<void>;
   private processCleanupCallback?: (sessionId: string) => void;
@@ -638,6 +712,8 @@ export class SessionManager {
     const manager = new SessionManager(options);
     registerLiveSessionManager(manager);
     await manager.initialize();
+    // Only now: a tick must not meet the sessions the server start is still restoring.
+    manager.currentConversationPoll.start();
     return manager;
   }
 
@@ -661,7 +737,6 @@ export class SessionManager {
     this.repositoryEnvLookup = options.repositoryEnvLookup;
     this.executeHookCommand = options.executeHookCommand;
     const workerOutputFileManager = options.workerOutputFileManager ?? new WorkerOutputFileManager();
-    this.workerOutputFileManager = workerOutputFileManager;
     this.interSessionMessageService = options.interSessionMessageService ?? new InterSessionMessageService();
     this.memoService = options.memoService ?? new MemoService();
     // MCP token registry: constructed BEFORE WorkerManager so both the PTY
@@ -683,6 +758,18 @@ export class SessionManager {
         throw new Error('SessionManager: mcpServerPermissionRepository not configured');
       },
     };
+    this.askConversationExistence = options.askConversationExistence ?? unknownConversationExistence;
+    this.askCurrentConversation = options.askCurrentConversation ?? unsupportedCurrentConversation;
+    this.currentConversationTimeoutMs = options.currentConversationTimeoutMs ?? CURRENT_CONVERSATION_TIMEOUT_MS;
+    this.currentConversationPoll = new CurrentConversationPoll<InternalSession>({
+      sessions: () => this.sessions.values(),
+      mayRead: (session, worker) => worker.pty !== null && this.mayPoll(session, worker, worker.pty),
+      maySave: (session, worker) => this.mayPollSave(session, worker),
+      read: (session, worker, shouldWarn) => this.adoptCurrentConversation(session, worker, 'poll', shouldWarn),
+      save: (session, worker) => this.saveAdoptedConversation(session, worker),
+      intervalMs: options.currentConversationPollIntervalMs,
+      startTimer: options.startCurrentConversationPoll,
+    });
     this.workerManager = new WorkerManager(
       userMode,
       agentManager,
@@ -695,6 +782,8 @@ export class SessionManager {
       (id) => embeddedAgentManager.getEmbeddedAgent(id),
       options.assertSpawnCwdFn,
       (id, session) => {
+        // No terminal is started once shutdown has begun: nothing would stop it or record it.
+        if (this.disposed) return new ServerStoppingError();
         if (this.isDeleting(id)) return new SessionDeletingError(id);
         if (this.isPausing(id)) return new SessionPausingError(id);
         // Neither marker is set, so the captured session can only have changed by a run that has already finished:
@@ -707,7 +796,11 @@ export class SessionManager {
         if (current !== session) return new SessionPausingError(id);
         return null;
       },
+      this.askConversationExistence,
+      (sessionId, workerId) => this.workerLifecycleManager.isRestartInFlight(sessionId, workerId),
     );
+    this.onUnexpectedAgentExit = options.onUnexpectedAgentExit;
+    this.registerPtyExitCallback();
     this.workerManager.setOnInitialPromptInjected((sessionId, workerId) => {
       // Fire-and-forget: this callback is invoked synchronously from a PTY
       // onData event listener (see WorkerManager.setupWorkerEventHandlers) and
@@ -732,6 +825,9 @@ export class SessionManager {
       });
     });
     this.pathExists = options?.pathExists ?? defaultPathExists;
+    // The adapter is only for tests that inject `pathExists`; it goes away when they inject `checkFolder`.
+    this.checkFolder = options.checkFolder
+      ?? (options.pathExists ? folderCheckerFrom(options.pathExists) : checkFolder);
     this.sessionRepository = options.sessionRepository;
     this.jobQueue = options?.jobQueue ?? null;
     this.db = options?.db ?? null;
@@ -741,6 +837,7 @@ export class SessionManager {
     this.readiness = {
       minOutputBytes: options.readiness?.minOutputBytes ?? WORKER_READY_MIN_OUTPUT_BYTES,
       settleMs: options.readiness?.settleMs ?? WORKER_READY_SETTLE_MS,
+      quietUnderFloorMs: options.readiness?.quietUnderFloorMs ?? WORKER_READY_QUIET_UNDER_FLOOR_MS,
       capMs: options.readiness?.capMs ?? WORKER_READY_CAP_MS,
     };
     this.todoRepository = options.todoRepository ?? null;
@@ -762,9 +859,25 @@ export class SessionManager {
           broadcast: (msg) => this.webSocketCallbacks?.broadcastToApp(msg),
         })
       : null;
+    this.startupQuestionTodo = new StartupQuestionTodo({
+      todoRepository: this.todoRepository,
+      getSession: (id) => this.sessions.get(id),
+      isPausing: (id) => this.isPausing(id),
+      isDeleting: (id) => this.isDeleting(id),
+      isConversionHeld: (sessionId, workerId) => this.conversionHolds?.isHeld(sessionId, workerId) ?? false,
+      broadcast: (msg) => this.webSocketCallbacks?.broadcastToApp(msg),
+      onStillWaiting: options.onStartupQuestionWaiting,
+    });
+    this.agentWaitingLog = new AgentWaitingLog({
+      getAgentId: (sessionId, workerId) => {
+        const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+        return worker?.type === 'agent' ? worker.agentId : undefined;
+      },
+    });
 
     this.submitSettleMs = options.conversionTrustHold?.submitSettleMs ?? SUBMIT_SETTLE_MS;
     this.idleGate = { ...NOTIFICATION_IDLE_GATE_DEFAULTS, ...options.notificationIdleGate };
+    this.enterTiming = { ...NOTIFICATION_ENTER_DEFAULTS, ...options.notificationEnter };
     this.notificationOutbox = this.deferredNotificationRepository
       ? new NotificationOutbox({
           repository: this.deferredNotificationRepository,
@@ -817,7 +930,23 @@ export class SessionManager {
           this.notificationOutbox?.kickIfWaiting(sessionId, workerId);
         }
       }
+      this.startupQuestionTodo.observe(
+        sessionId,
+        workerId,
+        state,
+        worker?.type === 'agent' && (worker.activityDetector?.isStartupQuestion() ?? false),
+      );
+      this.agentWaitingLog.observe(
+        sessionId,
+        workerId,
+        state,
+        () => worker?.type === 'agent' && (worker.activityDetector?.isStartupQuestion() ?? false),
+      );
       this.globalActivityCallback?.(sessionId, workerId, state);
+    });
+    this.workerManager.setOnPtyDetached((workerId) => {
+      this.startupQuestionTodo.cancel(workerId);
+      this.agentWaitingLog.cancel(workerId);
     });
     // A terminal that attached may be able to take what waited for it.
     this.workerManager.setOnPtyAttached((sessionId, workerId) => this.onPtyAttached(sessionId, workerId));
@@ -831,6 +960,7 @@ export class SessionManager {
       getSession: (id) => this.sessions.get(id),
       isSessionPausing: (id) => this.isPausing(id),
       isSessionDeleting: (id) => this.isDeleting(id),
+      deletionMark: this.workerManager,
       persistSession: (session) => this.persistSession(session),
       getPathResolver: (session) => this.getPathResolverForSession(session),
       getEmbeddedAgent: (id) => embeddedAgentManager.getEmbeddedAgent(id),
@@ -842,7 +972,11 @@ export class SessionManager {
       mcpServerPermissionRepository: this.mcpServerPermissionRepository,
       workerOutputFileManager,
       getMcpBaseUrl,
-      spawnAsUserFn: options.spawnAsUserFn,
+      // The embedded agent's process is not started once shutdown has begun either, checked where it is spawned.
+      spawnAsUserFn: (opts) => {
+        if (this.disposed) throw new ServerStoppingError();
+        return (options.spawnAsUserFn ?? spawnAsUser)(opts);
+      },
       ensureMemoryDirFn: options.ensureMemoryDirFn,
       resolveSandboxConfigFn: options.resolveSandboxConfigFn,
       sandboxSettingsCheck: options.sandboxSettingsCheck,
@@ -851,6 +985,7 @@ export class SessionManager {
       onSessionUpdated: (session) => this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session)),
       deliverWorkerNotification: (s, w, p) => this.deliverWorkerNotification(s, w, p),
       onWorkerReady: (sessionId, workerId) => this.notificationOutbox?.kick(sessionId, workerId),
+      onWorkerIdle: (sessionId, workerId) => this.notificationOutbox?.kickIfWaiting(sessionId, workerId),
       storeNotificationForPausingSession: async (s, w, p, opts) =>
         (await this.storeForPausingSession(s, w, p, opts))?.ok === false,
     });
@@ -882,8 +1017,10 @@ export class SessionManager {
       toPublicWorker: (w) => this.workerManager.toPublicWorker(w),
       toPersistedWorker: (w) => this.workerManager.toPersistedWorker(w),
       getServerPid: () => getServerPid(),
+      isServerStopping: () => this.disposed,
       getEmbeddedAgent: (id) => embeddedAgentManager.getEmbeddedAgent(id),
       getPrepareForConversion: (id) => this.conversionPrepare?.read(id) ?? null,
+      isManagedSession: options.isManagedSession,
     });
 
     this.workerLifecycleManager = new WorkerLifecycleManager({
@@ -894,6 +1031,7 @@ export class SessionManager {
         this.embeddedAgentWorkerService.discardHeldNotifications(workerId),
       deactivateEmbeddedAgentWorker: (sessionId, workerId) =>
         this.embeddedAgentWorkerService.deactivate(sessionId, workerId),
+      whileReplacingEmbeddedAgentWorker: (worker, run) => this.embeddedAgentWorkerService.whileReplacing(worker, run),
       activateEmbeddedAgentWorker: (sessionId, workerId) =>
         this.embeddedAgentWorkerService.activate(sessionId, workerId),
       getWebSocketCallbacks: () => this.webSocketCallbacks,
@@ -901,6 +1039,9 @@ export class SessionManager {
       pathExists: this.pathExists,
       getSession: (id) => this.sessions.get(id),
       persistSession: (session, executor) => this.persistSession(session, executor),
+      adoptCurrentConversation: async (session, worker) => {
+        await this.adoptCurrentConversation(session, worker, 'restart');
+      },
       saveGate: this.sessionSaveGate,
       getRepositoryEnvVars: (id) => this.getRepositoryEnvVars(id),
       toPublicSession: (session) => this.toPublicSession(session),
@@ -930,12 +1071,22 @@ export class SessionManager {
         (sessionId, workerId, data) => this.writeWorkerInput(sessionId, workerId, data),
         (sessionId, workerId) => {
           const s = this.sessions.get(sessionId);
-          return !!s && s.workers.has(workerId);
+          // A worker being ended stays in the map until its PTY has exited.
+          return (
+            !!s &&
+            s.workers.has(workerId) &&
+            !this.workerManager.isWorkerDeleted(s, workerId) &&
+            !this.isDeleting(sessionId) &&
+            !this.isPausing(sessionId) &&
+            // Held by worktree removal while it kills workers, before `deleting` is set.
+            this.sessionPauseResumeService.peekLifecycleLockHolder(sessionId) !== 'deletion'
+          );
         },
       );
 
     this.sessionMetadataService = new SessionMetadataService({
       getSession: (id) => this.sessions.get(id),
+      isResumeInProgress: (id) => this.sessionPauseResumeService.peekLifecycleLockHolder(id) === 'resume',
       sessionRepository: this.sessionRepository,
       persistSession: (session) => this.persistSession(session),
       toPublicSession: (session) => this.toPublicSession(session),
@@ -946,16 +1097,14 @@ export class SessionManager {
 
     this.sessionInitializationService = new SessionInitializationService({
       sessionRepository: this.sessionRepository,
-      pathExists: this.pathExists,
+      checkFolder: this.checkFolder,
       isSessionInMemory: (id) => this.sessions.has(id),
-      workerOutputFileManager: this.workerOutputFileManager,
-      jobQueue: this.jobQueue,
       db: this.db,
-      getPathResolverForPersistedSession: (persisted) => this.getPathResolverForPersistedSession(persisted),
       baseDirForPersistedSession: (persisted) => this.baseDirForPersistedSession(persisted, getConfigDir()),
       getServerPid,
       resolveSpawnUsername: (createdBy) => resolveSpawnUsername(createdBy, this.userRepository),
       sweepOrphanProcessesImpl: options.sweepOrphanProcessesImpl,
+      runEnvironment: options.runEnvironment,
     });
 
     this.sessionDeletionService = new SessionDeletionService({
@@ -998,6 +1147,9 @@ export class SessionManager {
     });
 
     this.sessionPauseResumeService = new SessionPauseResumeService({
+      adoptCurrentConversation: async (session, worker) => {
+        await this.adoptCurrentConversation(session, worker, 'pause');
+      },
       getSession: (id) => this.sessions.get(id),
       // The resumed object is live before its workers are up and before the flush ran: the outbox stays
       // away until then, so that nothing is typed into a worker that is not ready.
@@ -1017,7 +1169,7 @@ export class SessionManager {
         this.embeddedAgentWorkerService.deactivate(sessionId, workerId),
       activateEmbeddedAgentWorker: (sessionId, workerId) =>
         this.embeddedAgentWorkerService.activate(sessionId, workerId),
-      pathExists: this.pathExists,
+      checkFolder: this.checkFolder,
       getRepositoryEnvVars: (id) => this.getRepositoryEnvVars(id),
       getPathResolverForSession: (session) => this.getPathResolverForSession(session),
       toPublicSession: (session) => this.toPublicSession(session),
@@ -1071,18 +1223,36 @@ export class SessionManager {
 
     // Auto-resume sessions that were active before the server died.
     // Resume sequentially to avoid resource spikes.
+    let resumed = 0;
+    let failed = 0;
     for (const sessionId of autoResumeSessionIds) {
       try {
         // A server restart resumes workers only; the resume command is for a user resume.
-        await this.guardResumeHold(sessionId, () => this.sessionPauseResumeService.resumeSession(sessionId, false));
-        logger.info({ sessionId }, 'Auto-resumed previously active session');
+        const outcome = await this.guardResumeHold(sessionId, () =>
+          this.sessionPauseResumeService.resumeSession(sessionId, false));
+        if (outcome) {
+          resumed++;
+          logger.info({ sessionId }, 'Auto-resumed previously active session');
+        } else {
+          failed++;
+          logger.error({ sessionId, reason: 'no_session' }, 'Failed to auto-resume session');
+        }
       } catch (error) {
-        logger.error({ sessionId, err: error }, 'Failed to auto-resume session');
+        failed++;
+        if (error instanceof TemplateExpansionError) {
+          logger.error(
+            { sessionId, reason: 'agent_command_refused', refusal: error.message },
+            'Failed to auto-resume session',
+          );
+        } else {
+          const code = error instanceof ApiError ? error.code : undefined;
+          logger.error({ sessionId, ...(code && { code }), err: error }, 'Failed to auto-resume session');
+        }
       }
     }
 
     if (autoResumeSessionIds.length > 0) {
-      logger.info({ count: autoResumeSessionIds.length }, 'Auto-resume completed');
+      logger.info({ resumed, failed }, 'Auto-resume completed');
     }
 
     // Prime username lookup for all in-memory sessions. Sync serialization
@@ -1133,20 +1303,20 @@ export class SessionManager {
    *
    * - `terminal`, `embedded-agent` and any other non-`agent` type: immediately (a
    *   shell has no prompt to wait for; an embedded agent queues input).
-   * - `agent` (PTY): output-quiet readiness, agent-agnostic. Resolves when ALL hold:
-   *   (a) the command was typed into the login shell (`commandInjection`);
-   *   (b) at least `minOutputBytes` of output arrived after that; (c) `settleMs`
-   *   have passed since the last output chunk. Or the cap (`capMs`) elapsed: a warn
+   * - `agent` (PTY): output-quiet readiness, agent-agnostic. Resolves once the command
+   *   was typed into the login shell (`commandInjection`) and {@link msUntilReady} says
+   *   the terminal has been quiet long enough. Or the cap (`capMs`) elapsed: a warn
    *   is logged and the promise resolves. If the PTY is gone after the injection it
-   *   resolves at once (the digest write then fails pty-inactive and is logged).
+   *   resolves at once (a deferred digest write then fails pty-inactive and is
+   *   logged; a waiting notification is not typed into the gone PTY).
    *
-   * Basis. The first post-injection chunk is the shell's echo of the typed command
-   * (tens to a few hundred bytes); the agent's own first frame comes one process
-   * startup later (box drawing and colours, kilobytes). The byte floor separates
-   * the two, so a quiet gap between the echo and the first frame cannot pass the
-   * gate. The settle window separates a frame still being drawn, or a spinner
-   * (a chunk every few tens of ms), from a prompt at rest. The activity detector
-   * is not involved: its rate threshold does not fire on a TUI's few large redraws.
+   * Basis. The fast path's byte floor keeps the short quiet time from passing in a gap
+   * between the shell's echo of the typed command and the agent's first screen (see the
+   * measured numbers at {@link WORKER_READY_MIN_OUTPUT_BYTES}); the longer quiet time
+   * covers a screen under the floor, or none. The settle window separates a frame still
+   * being drawn, or a spinner (a chunk every few tens of ms), from a prompt at rest. The
+   * activity detector is not involved: its rate threshold does not fire on a TUI's few
+   * large redraws.
    */
   async waitForWorkerReady(sessionId: string, workerId: string): Promise<void> {
     const worker = this.getWorker(sessionId, workerId);
@@ -1161,7 +1331,7 @@ export class SessionManager {
     if (this.disposed) return new Promise<'settled' | 'cap'>(() => {});
 
     const workerId = worker.id;
-    const { minOutputBytes, settleMs, capMs } = this.readiness;
+    const { capMs } = this.readiness;
 
     return new Promise<'settled' | 'cap'>((resolve) => {
       let finished = false;
@@ -1186,14 +1356,17 @@ export class SessionManager {
           finish();
           return;
         }
-        if (worker.postInjectionOutputBytes < minOutputBytes) return;
-        const quietFor = Date.now() - (worker.lastOutputAt ?? Date.now());
-        settleTimer = setTimeout(() => finish(), Math.max(0, settleMs - quietFor));
+        const waitMs = this.msUntilAgentReady(worker);
+        if (waitMs === null) return;
+        settleTimer = setTimeout(() => {
+          this.logReadyUnderFloor(sessionId, worker);
+          finish();
+        }, waitMs);
       };
       const capTimer = setTimeout(() => {
         logger.warn(
-          { sessionId, workerId, capMs, minOutputBytes, settleMs, outputBytes: worker.postInjectionOutputBytes },
-          'Agent worker was not ready before the deferred digest; proceeding',
+          { sessionId, workerId, ...this.readiness, outputBytes: worker.postInjectionOutputBytes },
+          'Agent worker was not ready before a waiting notification or the deferred digest; proceeding',
         );
         finish('cap');
       }, capMs);
@@ -1208,17 +1381,210 @@ export class SessionManager {
     });
   }
 
+  /** {@link msUntilReady} for a worker's current terminal. */
+  private msUntilAgentReady(worker: InternalAgentWorker): number | null {
+    return msUntilReady({
+      injectedAt: worker.commandInjectedAt,
+      lastOutputAt: worker.lastOutputAt,
+      outputBytes: worker.postInjectionOutputBytes,
+      now: Date.now(),
+      config: this.readiness,
+    });
+  }
+
+  /** Called when a terminal is found ready: records, once per terminal, that the quiet path decided it. */
+  private logReadyUnderFloor(sessionId: string, worker: InternalAgentWorker): void {
+    const { pty, commandInjectedAt } = worker;
+    const counts = underFloor(worker.postInjectionOutputBytes, this.readiness);
+    if (pty === null || commandInjectedAt === null || counts === null) return;
+    if (this.underFloorLoggedPtys.has(pty)) return;
+    this.underFloorLoggedPtys.add(pty);
+    logger.info(
+      {
+        sessionId,
+        workerId: worker.id,
+        ...counts,
+        quietMs: Date.now() - (worker.lastOutputAt ?? commandInjectedAt),
+      },
+      'Agent terminal became ready under the output floor',
+    );
+  }
+
   /**
-   * Set up the PTY exit callback to update session activation state when workers exit.
-   * This broadcasts session-updated events to keep clients in sync.
+   * What an exit of a PTY worker means for its session: broadcast the new activation state and, for an
+   * unexpected exit of an agent, save it. Registered by the constructor, before the automatic resume,
+   * so that an agent that ends during it is saved too.
    */
-  setupPtyExitCallback(): void {
-    this.workerManager.setGlobalPtyExitCallback((sessionId, _workerId, _reason) => {
+  private registerPtyExitCallback(): void {
+    this.workerManager.setGlobalPtyExitCallback((sessionId, workerId, reason, agentExit) => {
       const session = this.sessions.get(sessionId);
       if (session) {
         // Broadcast session update with new activation state
         this.sessionLifecycleCallbacks?.onSessionUpdated?.(this.toPublicSession(session));
+        // A managed stop saves the session itself; nothing else records an unexpected exit.
+        if (reason === 'unexpected' && !this.disposed && session.workers.get(workerId)?.type === 'agent') {
+          // The save comes first: it registers the work that the next activation waits for.
+          this.persistAfterAgentExit(session, workerId, agentExit);
+          if (agentExit) this.onUnexpectedAgentExit?.({ sessionId, workerId, exit: agentExit });
+        }
       }
+    });
+  }
+
+  /**
+   * Save the session so the exited worker's stored pid is cleared. When the ended activation typed the
+   * initial prompt, the same save also records whether the prompt is still to be delivered, and the next
+   * activation of the worker waits for it.
+   */
+  private persistAfterAgentExit(session: InternalSession, workerId: string, agentExit?: AgentExit): void {
+    if (!agentExit?.typedInitialPrompt || this.isPausing(session.id) || this.isDeleting(session.id)) {
+      void this.saveAgentExit(session, workerId);
+      return;
+    }
+    this.workerManager.addExitWork(
+      workerId,
+      this.recordUnreceivedInitialPrompt(session, workerId, agentExit)
+        .catch((err: unknown) => {
+          logger.error({ sessionId: session.id, workerId, err }, 'Failed to check whether the initial prompt was received');
+        })
+        .then(() => (this.disposed ? undefined : this.saveAgentExit(session, workerId))),
+    );
+  }
+
+  /** Put `initialPromptDelivered` back to false when the ended agent shows that nobody received the prompt. */
+  private async recordUnreceivedInitialPrompt(
+    session: InternalSession,
+    workerId: string,
+    agentExit: AgentExit,
+  ): Promise<void> {
+    const worker = session.workers.get(workerId);
+    if (worker?.type !== 'agent' || worker.sdkSessionId === null || isFreshStartSdkSessionId(worker.sdkSessionId)) return;
+    const { sdkSessionId: conversationId, agentId } = worker;
+    const existence = await this.askConversationExistence({
+      agentId,
+      sessionId: session.id,
+      conversationId,
+      username: await resolveSpawnUsername(session.createdBy, this.userRepository),
+      cwd: session.locationPath,
+      repositoryEnvVars: await this.getWorkerRepositoryEnvVars(session.id),
+    });
+    if (isInitialPromptUnreceived({ ...agentExit, existence })) {
+      session.initialPromptDelivered = false;
+    }
+  }
+
+  /**
+   * Ask which conversation the worker's terminal is in and store it as the
+   * worker's conversation id. The only writer of an asked id. Never rejects.
+   *
+   * `trigger` `'pause'` is the pause's own question: it is applied while the
+   * session is pausing, and the pause's save carries it. The `'poll'` answer is
+   * dropped (null) when the session may no longer be polled; it logs its own
+   * unknown answers.
+   */
+  private async adoptCurrentConversation(
+    session: InternalSession,
+    worker: InternalAgentWorker,
+    trigger: 'pause' | 'restart' | 'poll',
+    shouldWarn?: (reason: string) => boolean,
+  ): Promise<CurrentConversation | null> {
+    const pty = worker.pty;
+    if (!pty) return null;
+    // Before the question is built: that resolves the user name and the environment.
+    if (!supportsCurrentConversation(worker.agentId)) return { kind: 'unknown', reason: 'unsupported' };
+    const context = { sessionId: session.id, workerId: worker.id };
+    const storedAtStart = worker.sdkSessionId;
+    // The bound covers the lookups and the question only: what writes runs after
+    // it, so an answer that comes late is never applied.
+    const build = async (): Promise<CurrentConversation> =>
+      this.askCurrentConversation({
+        agentId: worker.agentId,
+        sessionId: session.id,
+        username: await resolveSpawnUsername(session.createdBy, this.userRepository),
+        cwd: session.locationPath,
+        ptyPid: pty.pid,
+        repositoryEnvVars: await this.getWorkerRepositoryEnvVars(session.id),
+        worker,
+        shouldWarn,
+      });
+    const answer = await raceWithTimeout(build(), this.currentConversationTimeoutMs, 'timed out').catch(
+      (err: unknown): CurrentConversation => ({
+        kind: 'unknown',
+        reason: 'unreadable',
+        detail: err instanceof Error ? err.message : String(err),
+      }),
+    );
+    // A poll's answer is older than an id stored while it was read, by a restart's own question.
+    if (trigger === 'poll' && (worker.sdkSessionId !== storedAtStart || !this.mayPoll(session, worker, pty))) return null;
+    if (answer.kind === 'unknown') {
+      // An agent that cannot be asked is the ordinary case.
+      if (trigger !== 'poll' && answer.reason !== 'unsupported') {
+        logger.info({ ...context, reason: answer.reason }, 'The current conversation is unknown');
+      }
+      return answer;
+    }
+
+    // No await between these checks and the assignment.
+    if (answer.id === worker.sdkSessionId || isFreshStartSdkSessionId(worker.sdkSessionId)) return answer;
+    if (this.sessions.get(session.id)?.workers.get(worker.id) !== worker || worker.pty !== pty) return null;
+    if (this.isDeleting(session.id)) return null;
+    if (trigger !== 'pause' && this.isPausing(session.id)) return null;
+    worker.sdkSessionId = answer.id;
+
+    if (trigger === 'pause') return answer;
+    await this.saveAdoptedConversation(session, worker);
+    return answer;
+  }
+
+  /** Save the session for an adopted id; a failure is remembered for the poll to repeat. Never rejects. */
+  private async saveAdoptedConversation(session: InternalSession, worker: InternalAgentWorker): Promise<void> {
+    let failed = false;
+    await this.persistSession(session).catch((err: unknown) => {
+      failed = true;
+      logger.warn({ sessionId: session.id, workerId: worker.id, err }, 'Could not save the current conversation');
+    });
+    if (worker.conversationPoll) worker.conversationPoll.unsaved = failed;
+  }
+
+  /** Whether the poll may ask about this worker's terminal, and apply what it is told. */
+  private mayPoll(session: InternalSession, worker: InternalAgentWorker, pty: InternalAgentWorker['pty']): boolean {
+    return worker.pty === pty && this.mayPollSave(session, worker);
+  }
+
+  /** Whether the poll may write for this worker. */
+  private mayPollSave(session: InternalSession, worker: InternalAgentWorker): boolean {
+    return this.mayTouchWorker(session, worker);
+  }
+
+  /**
+   * Whether the server may act on this worker on its own: not after dispose, nor while the session
+   * pauses or is deleted, or any operation holds its lifecycle lock (a resume, a conversion, a removal).
+   */
+  private mayTouchWorker(session: InternalSession, worker: InternalWorker): boolean {
+    return this.mayTouchSession(session) && session.workers.get(worker.id) === worker;
+  }
+
+  /** {@link mayTouchWorker}'s rule about the session, for an action that has no worker yet. */
+  private mayTouchSession(session: InternalSession): boolean {
+    return (
+      !this.disposed &&
+      this.sessions.get(session.id) === session &&
+      !this.isDeleting(session.id) &&
+      !this.isPausing(session.id) &&
+      this.sessionPauseResumeService.peekLifecycleLockHolder(session.id) === undefined
+    );
+  }
+
+  /** Never rejects. */
+  private saveAgentExit(session: InternalSession, workerId: string): Promise<void> {
+    return this.persistSession(session).catch((err: unknown) => {
+      const context = { sessionId: session.id, workerId, err };
+      // A pause or a deletion has taken over the row; it must not be written again.
+      if (err instanceof SessionPausingError || err instanceof SessionDeletingError) {
+        logger.debug(context, 'Skipped saving an agent worker exit');
+        return;
+      }
+      logger.error(context, 'Failed to save the session after an agent worker exit');
     });
   }
 
@@ -1257,7 +1623,15 @@ export class SessionManager {
       // genuine activation failure -- classification into a user-facing
       // message is the caller's job (REST route / MCP tool), mirroring
       // delegate_to_worktree's own classification.
-      await this.activateEmbeddedAgentWorker(sessionId, toWorkerId);
+      if ((await nullIfSuperseded(this.activateEmbeddedAgentWorker(sessionId, toWorkerId))) === null) {
+        if (!this.embeddedAgentWorkerService.hasWorker(sessionId, toWorkerId)) return null;
+        throw new EmbeddedMessageDeliveryError(AGENT_STOPPING_MESSAGE, 'STOPPING');
+      }
+
+      // The start may have ended at another worker under this id: deliver by that one's rules and name.
+      const current = this.sessions.get(sessionId)?.workers.get(toWorkerId);
+      if (!current) return null;
+      if (current.type !== 'embedded-agent') throw new EmbeddedMessageDeliveryError(AGENT_STOPPING_MESSAGE, 'STOPPING');
 
       // Embedded delivery has no file-attachment concept; fold the
       // attachments into the text as a labelled block (best-effort parity
@@ -1271,7 +1645,7 @@ export class SessionManager {
       // the path-omission below only ever triggers for a KNOWN openai-api
       // definition that has explicitly declared it cannot see images --
       // never as a side effect of a lookup miss.
-      const targetDefinition = this.embeddedAgentDefinitions.getEmbeddedAgent(targetWorker.embeddedAgentId);
+      const targetDefinition = this.embeddedAgentDefinitions.getEmbeddedAgent(current.embeddedAgentId);
       const supportsImages =
         targetDefinition?.engine === 'openai-api' ? targetDefinition.provider.supportsImages === true : true;
       const deliveryText = composeEmbeddedAgentDeliveryText(content, attachments ?? [], supportsImages);
@@ -1290,7 +1664,7 @@ export class SessionManager {
         fromWorkerId: effectiveFromWorkerId,
         fromWorkerName,
         toWorkerId,
-        toWorkerName: targetWorker.name,
+        toWorkerName: current.name,
         content,
         timestamp: new Date().toISOString(),
       };
@@ -1400,7 +1774,7 @@ export class SessionManager {
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts?: { replyToSessionId?: string; sourceId?: string },
+    opts?: { replyToSessionId?: string; sourceId?: string; whenBusy?: 'refuse' },
   ): Promise<SendUserMessageResult> {
     return this.embeddedAgentWorkerService.sendSystemNotification(sessionId, workerId, params, opts);
   }
@@ -1417,8 +1791,9 @@ export class SessionManager {
    *   failures are reported via the return value, matching the best-effort
    *   semantics those direct calls already had.
    * - embedded-agent: delegates to sendEmbeddedAgentSystemNotification,
-   *   which activates a dormant worker on delivery and (R3) queues the
-   *   notification instead of failing when the worker is mid-turn.
+   *   which activates a dormant worker on delivery. A busy worker refuses a
+   *   stored notice (the outbox keeps its row and retries); a notice that is
+   *   not stored (R3) is queued in memory instead.
    * - Any other worker kind (a plain terminal included), or an unresolved
    *   session/worker: `{ ok: false }`, with nothing written.
    *
@@ -1450,7 +1825,8 @@ export class SessionManager {
       const held = await holds.storeWhileHeld(sessionId, workerId, () =>
         this.deferWorkerNotification(sessionId, workerId, params, opts, undefined),
       );
-      if (held) return held;
+      // A pause in flight outlasts the hold: the row then waits for a resume.
+      if (held) return held.ok && !this.isPausing(sessionId) ? { ok: true, deferred: 'held' } : held;
     }
 
     // (1) A pause in flight: the session is still in memory with its workers
@@ -1520,7 +1896,7 @@ export class SessionManager {
     }
 
     if (worker.type === 'agent') {
-      // The delayed Enter goes to the terminal that took the text, or nowhere.
+      // The Enter goes to the terminal that took the text, or nowhere.
       let tookText: unknown = null;
       const writeInput = (data: string): boolean => {
         const current = this.getWorker(sessionId, workerId);
@@ -1531,21 +1907,14 @@ export class SessionManager {
         return written;
       };
       try {
-        // TS does not distribute an object spread over a union type's
-        // discriminant the way this reconstructs WritePtyNotificationParams
-        // from PtyNotificationParams + writeInput -- the cast is safe
-        // because `params` is already a valid member of the union and
-        // `writeInput` is the only field Omit removed.
-        let markEnterAttempted!: () => void;
-        const enterAttempted = new Promise<void>((resolve) => { markEnterAttempted = resolve; });
-        const { written } = writePtyNotification({
-          ...params,
-          writeInput,
-        } as WritePtyNotificationParams, opts.onSubmitted, markEnterAttempted);
-        if (!written) {
+        if (!writeInput(buildPtyNotificationText(params))) {
           return { ok: false, error: 'PTY write rejected: worker PTY is not active', reason: 'pty-inactive' };
         }
-        opts.onEnterPending?.(enterAttempted);
+        const agent = this.sessions.get(sessionId)?.workers.get(workerId);
+        if (agent?.type === 'agent') {
+          const written = this.enterWhenSettled(sessionId, agent, writeInput, params.kind, opts);
+          opts.onEnterPending?.(written);
+        }
         if (opts.replyToSessionId) {
           // After the text was accepted only: a refused notice must not leave instructions behind.
           try {
@@ -1567,6 +1936,7 @@ export class SessionManager {
       if (!result.ok) {
         return { ok: false, error: result.error, reason: 'embedded-delivery-failed' };
       }
+      if ('taken' in result && result.taken) opts.onTakenPending?.(result.taken);
       return { ok: true };
     }
 
@@ -1577,16 +1947,53 @@ export class SessionManager {
     };
   }
 
+  /** Write the Enter of the notice just typed once its text has settled. Resolves with whether it was written. */
+  private enterWhenSettled(
+    sessionId: string,
+    worker: InternalAgentWorker,
+    writeInput: (data: string) => boolean,
+    kind: PtyNotificationParams['kind'],
+    opts: OutboxAttemptOptions,
+  ): Promise<boolean> {
+    const pty = worker.pty;
+    let resolve!: (written: boolean) => void;
+    const written = new Promise<boolean>((r) => { resolve = r; });
+    const entry = { workerId: worker.id, written, cancel: (): void => {} };
+    this.pendingEnters.add(entry);
+    entry.cancel = enterAfterTextSettled({
+      waiters: worker.postInjectionOutputWaiters,
+      timing: this.enterTiming,
+      isTerminalGone: () => worker.pty === null || worker.pty !== pty,
+      mayWrite: () =>
+        !this.isPausing(sessionId) && !this.isDeleting(sessionId) && this.sessions.get(sessionId)?.workers.get(worker.id) === worker,
+      activityState: () => worker.activityState,
+      writeEnter: () => writeInput('\r'),
+      log: logger,
+      logContext: { sessionId, workerId: worker.id, kind, rowId: opts.rowId },
+      onDone: (entered) => {
+        this.pendingEnters.delete(entry);
+        resolve(entered);
+        if (entered) opts.onSubmitted?.();
+      },
+    });
+    return written;
+  }
+
   /**
    * Store a notification for a worker of a session that is pausing, if the
    * disposition table says to. `null` when nothing was stored (not a
    * notification-capable worker, a kind that is not deferred, or no store).
+   *
+   * Recorded through the outbox without waiting for a delivery in flight to the worker, which a pause
+   * may be waiting on. The outbox owns the row if the session is still in memory by then; a pause that has
+   * removed it leaves the row to the resume digest. It delivers it itself if the pause failed, and
+   * `queued` says so.
    */
   private async storeForPausingSession(
     sessionId: string,
     workerId: string,
     params: PtyNotificationParams,
-    opts: { replyToSessionId?: string; sourceId?: string; queuedAt?: string },
+    opts: { replyToSessionId?: string; sourceId?: string; queuedAt?: string; onSubmitted?: () => void },
   ): Promise<WorkerNotificationResult | null> {
     const worker = this.sessions.get(sessionId)?.workers.get(workerId);
     if (!worker || !canReceiveNotifications(this.workerManager.toPublicWorker(worker))) return null;
@@ -1597,7 +2004,29 @@ export class SessionManager {
       );
       return null;
     }
-    return this.deferWorkerNotification(sessionId, workerId, params, opts, undefined);
+    const outbox = this.notificationOutbox;
+    if (!outbox) return null;
+    const recorded = await outbox.recordWaiting(
+      {
+        sessionId,
+        workerId,
+        params,
+        replyToSessionId: opts.replyToSessionId,
+        sourceId: opts.sourceId,
+        queuedAt: opts.queuedAt,
+        onSubmitted: opts.onSubmitted,
+      },
+      () => this.sessions.has(sessionId),
+    );
+    if (!recorded.ok) return recorded;
+    const pausing = this.isPausing(sessionId);
+    logger.info({ sessionId, workerId, kind: params.kind, pausing }, 'Deferred a notification for a pausing session');
+    // The pause is over and the session is live: it failed, and the notice is the outbox's to deliver now.
+    if (!pausing && this.sessions.has(sessionId)) {
+      outbox.kick(sessionId, workerId);
+      return { ok: true, queued: true };
+    }
+    return { ok: true, deferred: 'paused' };
   }
 
   /**
@@ -1672,7 +2101,7 @@ export class SessionManager {
       { sessionId, workerId, kind: params.kind, pausedAt: pausedAt ?? null, pausing: this.isPausing(sessionId) },
       'Deferred a notification for a paused session',
     );
-    return { ok: true, deferred: true };
+    return { ok: true, deferred: 'paused' };
   }
 
   /** Remove the stored notifications of one source before the resume that would deliver them. */
@@ -1739,9 +2168,10 @@ export class SessionManager {
     if (prepared !== null) {
       this.remindInBackground(sessionId, prepared, async () => {
         await Promise.all([this.waitForWorkerReady(sessionId, prepared), flush]);
-        // So that the delayed Enter of a digest just typed cannot merge with the
-        // reminder: the flush resolves at the digest's text, before that Enter.
-        await Bun.sleep(NOTIFICATION_ENTER_DELAY_MS + this.submitSettleMs);
+        // So that the Enter of a digest just typed cannot merge with the reminder:
+        // the flush resolves at the digest's text, before that Enter.
+        await Promise.all([...this.pendingEnters].filter((e) => e.workerId === prepared).map((e) => e.written));
+        await Bun.sleep(this.submitSettleMs);
       });
     }
     return flush;
@@ -1761,6 +2191,7 @@ export class SessionManager {
     const pty = worker.type === 'agent' ? worker.pty : null;
     const remind = async () => {
       await ready();
+      if (this.disposed) return;
       await reminder.remindReturnedWorker(sessionId, workerId, {
         isSame: () =>
           this.getWorker(sessionId, workerId) === worker &&
@@ -2720,6 +3151,7 @@ export class SessionManager {
           this.conversionHolds?.forgetSession(id);
           // The row is gone (its notices went with it through the foreign keys): nothing is left to deliver.
           this.notificationOutbox?.clearSession(id);
+          for (const listener of this.sessionDeletedListeners) listener(id);
         }
         return deleted;
       } finally {
@@ -2826,19 +3258,27 @@ export class SessionManager {
    * Delegates to SessionPauseResumeService.
    * @throws SessionDeletingError while a deletion is in flight or holds the lifecycle lock
    */
-  async pauseSession(id: string, callerSessionId?: string): Promise<PauseSessionOutcome> {
-    // A second pause joins the one in flight: same outcome, no second hook run.
+  async pauseSession(
+    id: string,
+    origin: PauseOrigin,
+    callerSessionId?: string,
+    options?: PauseOptions,
+  ): Promise<PauseSessionOutcome> {
+    // A second pause joins the one in flight: same outcome, no second hook run. Whose pause it is follows
+    // PAUSE_ORIGIN_RANK, and is written before the outcome is given to anyone.
     const inFlight = this.pausing.get(id);
-    if (inFlight) return inFlight;
+    if (inFlight) {
+      if (PAUSE_ORIGIN_RANK[origin] > PAUSE_ORIGIN_RANK[inFlight.origin]) inFlight.origin = origin;
+      return inFlight.outcome;
+    }
 
     // The lock covers a worktree removal, during which `deleting` is still empty.
     if (this.isDeleting(id) || this.sessionPauseResumeService.peekLifecycleLockHolder(id) === 'deletion') {
       throw new SessionDeletingError(id);
     }
 
-    // Registered before the service runs (an async function executes
-    // synchronously up to its first await, and the service issues its first
-    // worker kill in that segment), so the guard covers the kill phase too.
+    // Registered before the service runs, so the guard covers everything the
+    // service does, from the question to each agent to the kills.
     let resolveOutcome!: (outcome: PauseSessionOutcome) => void;
     let rejectOutcome!: (reason: unknown) => void;
     const joinable = new Promise<PauseSessionOutcome>((resolve, reject) => {
@@ -2848,10 +3288,18 @@ export class SessionManager {
     // The first caller sees the failure through its own promise; this keeps an
     // unjoined rejection from surfacing as an unhandled one.
     joinable.catch(() => {});
-    this.pausing.set(id, joinable);
+    const pause = { outcome: joinable, origin };
+    this.pausing.set(id, pause);
 
     try {
-      const outcome = await this.sessionPauseResumeService.pauseSession(id, callerSessionId);
+      const outcome = await this.sessionPauseResumeService.pauseSession(id, origin, callerSessionId, options);
+      // A loop, and in this function: nothing may come between its last look and the end of the pause,
+      // or a caller that joins in that gap is lost.
+      let recorded = origin;
+      while (outcome.paused && pause.origin !== recorded) {
+        recorded = pause.origin;
+        await this.recordJoinedPauseOrigin(id, recorded);
+      }
       resolveOutcome(outcome);
       return outcome;
     } catch (err) {
@@ -2866,9 +3314,30 @@ export class SessionManager {
     }
   }
 
+  /** Write whose pause the one just made is. A failure is logged: the session is paused either way. */
+  private async recordJoinedPauseOrigin(id: string, origin: PauseOrigin): Promise<void> {
+    try {
+      const pausedAt = (await this.sessionRepository.findById(id))?.pausedAt;
+      if (pausedAt) await this.sessionRepository.setPauseOrigin(id, pausedAt, origin);
+    } catch (err) {
+      logger.error({ sessionId: id, origin, err }, 'Failed to record who paused the session');
+    }
+  }
+
   /** True while a pause for the session is in flight (see {@link pausing}). */
   isPausing(id: string): boolean {
     return this.pausing.has(id);
+  }
+
+  /**
+   * True only when the session is live in memory, neither pausing nor being deleted, and has no worker with
+   * this id. False for every state where the worker merely looks absent (paused, not yet loaded, etc.), so a
+   * caller may destroy things on true.
+   */
+  isWorkerRemovedFromLiveSession(sessionId: string, workerId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session || this.isPausing(sessionId) || this.isDeleting(sessionId)) return false;
+    return !session.workers.has(workerId);
   }
 
   /** Whether an ownership conversion holds the session's lifecycle lock. */
@@ -2900,13 +3369,50 @@ export class SessionManager {
   }
 
   /**
+   * Whether the server may act on its own on a session that is not running: not
+   * shutting down, not being paused or deleted, and held by no operation.
+   */
+  mayTouchStoppedSession(id: string): boolean {
+    return (
+      !this.disposed &&
+      !this.sessions.has(id) &&
+      !this.isDeleting(id) &&
+      !this.isPausing(id) &&
+      this.sessionPauseResumeService.peekLifecycleLockHolder(id) === undefined
+    );
+  }
+
+  /**
+   * {@link resumeSession} for the server's own resume: only a session it paused
+   * itself, and null without doing anything when it may not be touched.
+   */
+  async resumeSessionPausedByServer(id: string, runResumeCommand = false): Promise<ResumeSessionOutcome | null> {
+    if (!this.mayTouchStoppedSession(id)) return null;
+    const persisted = await this.sessionRepository.findById(id);
+    if (persisted) await this.primeUsernameCache(persisted.createdBy);
+    return this.guardResumeHold(id, () =>
+      this.sessionPauseResumeService.resumeSessionPausedByServer(id, runResumeCommand));
+  }
+
+  /** Write the server's pause on a stopped session whose row has neither a pause time nor an owner. */
+  async markSessionPausedByServer(id: string): Promise<boolean> {
+    if (!this.mayTouchStoppedSession(id)) return false;
+    return this.sessionPauseResumeService.markPausedByServer(id);
+  }
+
+  /** The folder check a resume applies. */
+  checkSessionFolder(path: string): ReturnType<FolderChecker> {
+    return this.checkFolder(path);
+  }
+
+  /**
    * Acquire the shared session-lifecycle exclusion as the
    * ownership-conversion holder (or its prepare step), so a concurrent ordinary
    * resume is rejected immediately for the whole duration.
    */
   acquireSessionLifecycleLock(
     sessionId: string,
-    holder: 'conversion' | 'prepare' | 'parameters' = 'conversion',
+    holder: 'conversion' | 'prepare' | 'parameters' | 'folder-repair' = 'conversion',
   ): boolean {
     return this.sessionPauseResumeService.acquireLifecycleLock(sessionId, holder);
   }
@@ -3046,21 +3552,20 @@ export class SessionManager {
     return this.workerLifecycleManager.getWorker(sessionId, workerId);
   }
 
-  /**
-   * Get a worker that is ready for PTY operations.
-   * Activates PTY if needed (after server restart).
-   */
-  async getAvailableWorker(sessionId: string, workerId: string): Promise<InternalPtyWorker | null> {
-    this.assertNotPausingOrDeleting(sessionId);
-    return this.workerLifecycleManager.getAvailableWorker(sessionId, workerId);
-  }
-
   /** Delete a worker from the session. */
   async deleteWorker(sessionId: string, workerId: string): Promise<boolean> {
     this.assertNotPausingOrDeleting(sessionId);
-    const deleted = await this.endingPrepareIfReplaced(sessionId, workerId, () =>
-      this.workerLifecycleManager.deleteWorker(sessionId, workerId),
-    );
+    let deleted = false;
+    try {
+      deleted = await this.endingPrepareIfReplaced(sessionId, workerId, () =>
+        this.workerLifecycleManager.deleteWorker(sessionId, workerId),
+      );
+    } finally {
+      // The worker stays: deliver what was held for it while the deletion ran.
+      if (!deleted && this.sessions.get(sessionId)?.workers.has(workerId)) {
+        this.notificationOutbox?.kickIfWaiting(sessionId, workerId);
+      }
+    }
     if (deleted) {
       this.notificationOutbox?.clearWorker(sessionId, workerId);
       await this.conversionHolds?.forget(sessionId, workerId);
@@ -3102,10 +3607,48 @@ export class SessionManager {
    */
   dispose(): void {
     this.disposed = true;
+    this.currentConversationPoll.stop();
+    this.workerManager.markServerShuttingDown();
+    this.startupQuestionTodo.dispose();
+    this.agentWaitingLog.dispose();
     this.disposeConversionHolds();
     this.disposeNotificationOutbox();
     this.cancelReadinessWaits();
+    this.disposeActivityDetectors();
     unregisterLiveSessionManager(this);
+  }
+
+  private disposeActivityDetectors(): void {
+    for (const session of this.sessions.values()) {
+      for (const worker of session.workers.values()) {
+        if (worker.type === 'agent') worker.activityDetector?.dispose();
+      }
+    }
+  }
+
+  /**
+   * Server shutdown, after `dispose()`: save every session in memory, which
+   * then persists no process id, in one transaction. Rows of other sessions
+   * are not written. A session whose pause or deletion has taken over its row
+   * refuses the save and is left to it.
+   */
+  async persistSessionsForShutdown(): Promise<void> {
+    if (this.sessions.size === 0) return;
+    const saveAll = async (executor?: Kysely<Database>): Promise<void> => {
+      for (const session of this.sessions.values()) {
+        try {
+          await this.persistSession(session, executor);
+        } catch (err) {
+          if (err instanceof SessionPausingError || err instanceof SessionDeletingError) continue;
+          throw err;
+        }
+      }
+    };
+    if (this.db) {
+      await this.db.transaction().execute(saveAll);
+    } else {
+      await saveAll();
+    }
   }
 
   /** Server shutdown: end every held message, keeping its rows. */
@@ -3113,9 +3656,10 @@ export class SessionManager {
     this.conversionHolds?.dispose();
   }
 
-  /** Server shutdown: stop every notification retry timer, keeping the rows. */
+  /** Server shutdown: stop every notification retry timer and pending Enter, keeping the rows. */
   disposeNotificationOutbox(): void {
     this.notificationOutbox?.dispose();
+    for (const pending of [...this.pendingEnters]) pending.cancel();
   }
 
   /**
@@ -3163,10 +3707,8 @@ export class SessionManager {
     const pty = worker.pty;
     if (pty === null) return false;
     if (this.readyAgentPtys.has(pty)) return true;
-    const { minOutputBytes, settleMs } = this.readiness;
-    // No output at all is quiet for ever; only a zero floor lets that pass.
-    const quietFor = worker.lastOutputAt === null ? Infinity : Date.now() - worker.lastOutputAt;
-    if (worker.postInjectionOutputBytes >= minOutputBytes && quietFor >= settleMs) {
+    if (this.msUntilAgentReady(worker) === 0) {
+      this.logReadyUnderFloor(sessionId, worker);
       this.readyAgentPtys.add(pty);
       return true;
     }
@@ -3209,13 +3751,18 @@ export class SessionManager {
   }
 
   /**
-   * Whether the outbox may deliver to the worker now: the session is live, no pause, deletion, resume
-   * flush or conversion hold is in the way.
+   * Whether the outbox may deliver to the worker now: the session is live, no pause, deletion (of the
+   * session or of the worker), resume flush or conversion hold is in the way.
    */
   private canDrainNotifications(sessionId: string, workerId: string): boolean {
     const live = this.sessions.get(sessionId);
     if (!live) return false;
     if (this.isPausing(sessionId) || this.isDeleting(sessionId)) return false;
+    // While its deletion runs, nothing more reaches the worker. A finished deletion answers as usual, so that
+    // what is left is dropped as addressed to a worker that is gone.
+    if (this.workerManager.isWorkerDeleted(live, workerId) && !this.workerManager.isWorkerDeletionFinished(live, workerId)) {
+      return false;
+    }
     if (this.resumeHolds.get(sessionId) === live) return false;
     return !(this.conversionHolds?.storesNotifications(sessionId, workerId) ?? false);
   }
@@ -3263,6 +3810,11 @@ export class SessionManager {
   /** Get current output offset for a worker. */
   async getCurrentOutputOffset(sessionId: string, workerId: string): Promise<number> {
     return this.workerLifecycleManager.getCurrentOutputOffset(sessionId, workerId);
+  }
+
+  /** Whether a restart of the worker is in flight, so that another one would be refused. */
+  isWorkerRestartInFlight(sessionId: string, workerId: string): boolean {
+    return this.workerLifecycleManager.isRestartInFlight(sessionId, workerId);
   }
 
   /** Restart an agent worker, optionally changing agent or branch. */
@@ -3328,6 +3880,75 @@ export class SessionManager {
       this.remindInBackground(sessionId, workerId, async () => {});
     }
     return worker;
+  }
+
+  /** Whether the server may add to a session on its own, by {@link mayTouchSession}. */
+  managedSessionState(sessionId: string): ManagedSessionState {
+    const session = this.sessions.get(sessionId);
+    if (!session) return 'not-loaded';
+    return this.mayTouchSession(session) ? 'touchable' : 'not-now';
+  }
+
+  /**
+   * Whether a terminal agent worker may be started by the server on its own: the rule of
+   * {@link mayTouchWorker}, and also no restart in flight and no conversion hold.
+   */
+  managedStartState(sessionId: string, workerId: string): ManagedStartState {
+    const session = this.sessions.get(sessionId);
+    if (!session) return 'session-not-loaded';
+    const worker = session.workers.get(workerId);
+    if (worker?.type !== 'agent') return 'worker-gone';
+    if (
+      !this.mayTouchWorker(session, worker) ||
+      this.workerLifecycleManager.isRestartInFlight(sessionId, workerId) ||
+      (this.conversionHolds?.isHeld(sessionId, workerId) ?? false)
+    ) {
+      return 'not-now';
+    }
+    return worker.pty === null ? 'startable' : 'running';
+  }
+
+  /**
+   * Whether the server may replace a session's folder: `running` or `stopped` by whether it is in memory,
+   * `not-now` while it is being deleted, paused or resumed, is held by a conversion or a restart, or any
+   * other operation holds its lifecycle lock.
+   */
+  managedFolderState(sessionId: string): ManagedFolderState {
+    const session = this.sessions.get(sessionId);
+    if (!session) return this.mayTouchStoppedSession(sessionId) ? 'stopped' : 'not-now';
+    if (!this.mayTouchSession(session)) return 'not-now';
+    for (const workerId of session.workers.keys()) {
+      if (
+        this.workerLifecycleManager.isRestartInFlight(sessionId, workerId) ||
+        (this.conversionHolds?.isHeld(sessionId, workerId) ?? false)
+      ) {
+        return 'not-now';
+      }
+    }
+    return 'running';
+  }
+
+  /** The OS user a session's processes run as. */
+  sessionSpawnUsername(createdBy: string | undefined): Promise<string> {
+    return resolveSpawnUsername(createdBy, this.userRepository);
+  }
+
+  /** @internal Exported for testing. {@link mayPollSave} for a worker named by id. */
+  mayPollSaveWorker(sessionId: string, workerId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    const worker = session?.workers.get(workerId);
+    return session !== undefined && worker?.type === 'agent' && this.mayPollSave(session, worker);
+  }
+
+  /** Whether the current activation of the worker attached the session's initial prompt. */
+  initialPromptAttached(sessionId: string, workerId: string): boolean {
+    const worker = this.sessions.get(sessionId)?.workers.get(workerId);
+    return worker?.type === 'agent' && worker.initialPromptAttached;
+  }
+
+  /** Call `listener` after a session has been deleted. */
+  addSessionDeletedListener(listener: (sessionId: string) => void): void {
+    this.sessionDeletedListeners.push(listener);
   }
 
   /** Restore a PTY worker, activating its PTY if needed after server restart. */
@@ -3396,6 +4017,17 @@ export class SessionManager {
     updates: { title?: string }
   ): Promise<{ success: boolean; title?: string; error?: string }> {
     return this.sessionMetadataService.updateSessionMetadata(sessionId, updates);
+  }
+
+  /**
+   * Write a session's link to its parent session, whether it is running or not. The stored row is
+   * written before this resolves. False when nothing was written.
+   */
+  async setParentLink(
+    sessionId: string,
+    link: { parentSessionId: string; parentWorkerId: string },
+  ): Promise<boolean> {
+    return this.sessionMetadataService.setParentLink(sessionId, link);
   }
 
   /**

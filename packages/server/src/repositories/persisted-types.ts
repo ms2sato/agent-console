@@ -104,6 +104,17 @@ export type PersistedWorker =
   | PersistedFileViewerWorker
   | PersistedEmbeddedAgentWorker;
 
+/** Who paused a session: a person, an agent through MCP, or the server on its own. */
+export type PauseOrigin = 'user' | 'agent' | 'server';
+
+/** A pause as it is written: an origin never exists without a pause time. */
+export interface SessionPause {
+  /** ISO 8601 timestamp of the pause. */
+  pausedAt: string;
+  /** Null when who paused it is not known. */
+  origin: PauseOrigin | null;
+}
+
 interface PersistedSessionBase {
   id: string;
   locationPath: string;
@@ -122,6 +133,8 @@ interface PersistedSessionBase {
   title?: string;
   /** ISO 8601 timestamp when session was paused (undefined = not paused) */
   pausedAt?: string;
+  /** Who paused it; undefined when not paused or not known. Stored only together with `pausedAt`. */
+  pausedOrigin?: PauseOrigin;
   /** Parent session ID that delegated this session */
   parentSessionId?: string;
   /** Parent worker ID that delegated this session */

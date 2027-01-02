@@ -1,17 +1,14 @@
-import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import * as fsPromises from 'fs/promises';
 import * as os from 'node:os';
 import type { Kysely } from 'kysely';
 import type { PersistedSession } from '../../repositories/persisted-types.js';
 import type { SessionRepository, SessionUpdateFields } from '../../repositories/index.js';
-import type { WorkerOutputFileManager } from '../../lib/worker-output-file.js';
-import type { JobQueue } from '../../jobs/index.js';
-import { JobQueue as RealJobQueue, JOB_TYPES } from '../../jobs/index.js';
+import type { FolderCheck, FolderChecker } from '../../lib/folder-check.js';
 import { rootLogger } from '../../lib/logger.js';
 import type { Database } from '../../database/schema.js';
 import { createDatabaseForTest } from '../../database/connection.js';
 import { SqliteSessionRepository } from '../../repositories/sqlite-session-repository.js';
-import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
 import { InvalidSessionDataScopeError } from '../../lib/session-data-path.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import { SessionInitializationService } from '../session-initialization-service.js';
@@ -22,6 +19,7 @@ import {
   buildPersistedAgentWorker,
   buildPersistedTerminalWorker,
   buildPersistedGitDiffWorker,
+  buildPersistedEmbeddedAgentWorker,
   buildPersistedFileViewerWorker,
 } from '../../__tests__/utils/build-test-data.js';
 
@@ -86,6 +84,19 @@ async function seedUnreadableSession(db: Kysely<Database>, sessionId: string): P
     .execute();
 }
 
+/**
+ * `ownerPid` is alive until the start-up pass saves the session it left
+ * untouched, so it is dead by the time the orphan cleanup checks it.
+ */
+function killOwnerAfterFirstCheck(repository: SessionRepository, ownerPid: number): void {
+  mockProcess.markAlive(ownerPid);
+  const realSave = repository.save.bind(repository);
+  spyOn(repository, 'save').mockImplementation(async (session, executor) => {
+    mockProcess.markDead(ownerPid);
+    await realSave(session, executor);
+  });
+}
+
 function createMockSessionRepository(sessions: PersistedSession[]): SessionRepository {
   let storedSessions = [...sessions];
   return {
@@ -121,32 +132,6 @@ function createMockSessionRepository(sessions: PersistedSession[]): SessionRepos
   } as SessionRepository;
 }
 
-// WorkerOutputFileManager / JobQueue are concrete classes with private
-// fields, so a plain object implementing only the methods a test actually
-// exercises cannot satisfy the class type structurally. Each helper types
-// its parameter as `Partial<X>`, so every provided method name/signature is
-// checked against the real class, and performs exactly one assertion inside
-// the helper body to bridge the private-member gap.
-function asWorkerOutputFileManager(stub: Partial<WorkerOutputFileManager>): WorkerOutputFileManager {
-  return stub as WorkerOutputFileManager;
-}
-
-function asJobQueue(stub: Partial<JobQueue>): JobQueue {
-  return stub as JobQueue;
-}
-
-function createMockWorkerOutputFileManager(): WorkerOutputFileManager {
-  return asWorkerOutputFileManager({
-    deleteSessionOutputs: mock(async () => {}),
-  });
-}
-
-function createMockJobQueue(): JobQueue {
-  return asJobQueue({
-    enqueue: mock(async () => 'job-id'),
-  });
-}
-
 describe('SessionInitializationService', () => {
   beforeEach(() => {
     resetProcessMock();
@@ -166,31 +151,25 @@ describe('SessionInitializationService', () => {
 
   function createService(options: {
     sessions: PersistedSession[];
-    pathExists?: (path: string) => Promise<boolean>;
+    checkFolder?: FolderChecker;
     inMemorySessionIds?: Set<string>;
-    jobQueue?: JobQueue | null;
     resolveSpawnUsername?: (createdBy?: string) => Promise<string>;
     sweepOrphanProcessesImpl?: typeof sweepOrphanProcesses;
   }) {
     const sessionRepository = createMockSessionRepository(options.sessions);
-    const workerOutputFileManager = createMockWorkerOutputFileManager();
-    const jobQueue = options.jobQueue === undefined ? createMockJobQueue() : options.jobQueue;
     const inMemoryIds = options.inMemorySessionIds ?? new Set<string>();
 
     const service = new SessionInitializationService({
       sessionRepository,
-      pathExists: options.pathExists ?? (async () => true),
+      checkFolder: options.checkFolder ?? (async () => ({ outcome: 'ok' })),
       isSessionInMemory: (id) => inMemoryIds.has(id),
-      workerOutputFileManager,
-      jobQueue,
-      getPathResolverForPersistedSession: () => new SessionDataPathResolver('/test/config/_quick', '/test/config'),
       baseDirForPersistedSession: () => '/test/config/_quick',
       getServerPid: () => TEST_SERVER_PID,
       resolveSpawnUsername: options.resolveSpawnUsername ?? defaultResolveSpawnUsername,
       sweepOrphanProcessesImpl: options.sweepOrphanProcessesImpl ?? noopSweepOrphanProcessesImpl,
     });
 
-    return { service, sessionRepository, workerOutputFileManager, jobQueue };
+    return { service, sessionRepository };
   }
 
   describe('initializeSessions (via initialize)', () => {
@@ -276,26 +255,162 @@ describe('SessionInitializationService', () => {
       expect(preserved!.pausedAt).toBe('2024-01-01T01:00:00.000Z');
     });
 
-    it('should remove sessions whose locationPath no longer exists', async () => {
+    it('keeps a session whose folder is missing and saves it as paused', async () => {
       const session = buildPersistedQuickSession({
-        id: 'orphan-session',
+        id: 'no-folder-session',
         locationPath: '/nonexistent/path',
         serverPid: 12345,
       });
       // serverPid 12345 is dead (not marked alive)
 
-      const { service, sessionRepository, workerOutputFileManager } = createService({
+      const { service, sessionRepository } = createService({
         sessions: [session],
-        pathExists: async () => false,
+        checkFolder: async () => ({ outcome: 'missing' }),
       });
-      await service.initialize();
+      const autoResume = await service.initialize();
 
-      // Session should be deleted
-      const saved = await sessionRepository.findAll();
-      expect(saved.find(s => s.id === 'orphan-session')).toBeUndefined();
+      const saved = await sessionRepository.findById('no-folder-session');
+      expect(saved?.serverPid).toBeNull();
+      expect(saved?.pausedAt).toBeDefined();
+      expect(saved?.pausedOrigin).toBe('server');
+      expect(autoResume).toEqual([]);
+    });
 
-      // Output files should be cleaned up
-      expect(workerOutputFileManager.deleteSessionOutputs).toHaveBeenCalledTimes(1);
+    describe('folder check that is not ok', () => {
+      let warnSpy: ReturnType<typeof spyOn<typeof rootLogger, 'warn'>>;
+
+      beforeEach(() => {
+        warnSpy = spyOn(rootLogger, 'warn');
+        warnSpy.mockClear();
+      });
+
+      afterEach(() => {
+        warnSpy.mockRestore();
+      });
+
+      const pausedWarnings = (): unknown[] =>
+        warnSpy.mock.calls
+          .map((call) => call[0] as unknown)
+          .filter((fields) => (fields as { event?: string }).event === 'session_paused_at_start');
+
+      function deadSession(id: string, locationPath = `/folders/${id}`): PersistedSession {
+        return buildPersistedQuickSession({
+          id,
+          locationPath,
+          serverPid: 12345,
+          workers: [
+            buildPersistedAgentWorker({ id: `${id}-agent`, pid: 1111 }),
+            buildPersistedTerminalWorker({ id: `${id}-terminal`, pid: 2222 }),
+            buildPersistedGitDiffWorker({ id: `${id}-diff` }),
+          ],
+        });
+      }
+
+      async function run(sessions: PersistedSession[], folders: Record<string, FolderCheck>) {
+        const swept: string[] = [];
+        const context = createService({
+          sessions,
+          checkFolder: async (folderPath) => folders[folderPath] ?? { outcome: 'ok' },
+          sweepOrphanProcessesImpl: async (sessionId) => {
+            swept.push(sessionId);
+            return { killedCount: 0, raw: okResult() };
+          },
+        });
+        const deleteSpy = spyOn(context.sessionRepository, 'delete');
+        const autoResume = await context.service.initialize();
+        return { ...context, swept, deleteSpy, autoResume };
+      }
+
+      const pids = (session: PersistedSession | null): unknown[] =>
+        (session?.workers ?? []).flatMap((w) => (w.type === 'agent' || w.type === 'terminal' ? [w.pid] : []));
+
+      for (const [label, folder] of [
+        ['missing', { outcome: 'missing', code: 'ENOENT' }],
+        ['unreadable (EACCES)', { outcome: 'unknown', code: 'EACCES' }],
+        ['unreadable (EIO)', { outcome: 'unknown', code: 'EIO' }],
+      ] as const) {
+        it(`saves a session with a ${label} folder as paused and deletes nothing`, async () => {
+          const result = await run([deadSession('s1')], { '/folders/s1': folder });
+
+          const saved = await result.sessionRepository.findById('s1');
+          expect(saved?.serverPid).toBeNull();
+          expect(new Date(saved!.pausedAt!).toISOString()).toBe(saved!.pausedAt!);
+          expect(pids(saved)).toEqual([null, null]);
+          expect(saved?.workers).toHaveLength(3);
+          expect(result.autoResume).toEqual([]);
+          expect(result.swept).toEqual(['s1']);
+          expect(result.deleteSpy).not.toHaveBeenCalled();
+          expect(pausedWarnings()).toEqual([
+            { event: 'session_paused_at_start', sessionId: 's1', outcome: folder.outcome, code: folder.code },
+          ]);
+        });
+      }
+
+      it('saves an embedded-agent worker of a paused session with no pid', async () => {
+        const session = buildPersistedQuickSession({
+          id: 's1',
+          locationPath: '/folders/s1',
+          serverPid: 12345,
+          workers: [buildPersistedEmbeddedAgentWorker({ id: 's1-embedded', pid: 3333 })],
+        });
+
+        const result = await run([session], { '/folders/s1': { outcome: 'missing' } });
+
+        const saved = await result.sessionRepository.findById('s1');
+        expect(saved?.workers.map((w) => ('pid' in w ? w.pid : 'none'))).toEqual([null]);
+      });
+
+      it('keeps every row when the parent of all folders is missing', async () => {
+        const sessions = ['s1', 's2', 's3'].map((id) => deadSession(id));
+        const result = await run(
+          sessions,
+          Object.fromEntries(sessions.map((s) => [s.locationPath, { outcome: 'missing' as const }])),
+        );
+
+        const saved = await result.sessionRepository.findAll();
+        expect(saved.map((s) => s.id).sort()).toEqual(['s1', 's2', 's3']);
+        expect(saved.every((s) => !!s.pausedAt)).toBe(true);
+        expect(result.autoResume).toEqual([]);
+        expect(result.deleteSpy).not.toHaveBeenCalled();
+      });
+
+      it('boundary: no sessions', async () => {
+        const result = await run([], {});
+
+        expect(await result.sessionRepository.findAll()).toEqual([]);
+        expect(result.autoResume).toEqual([]);
+        expect(pausedWarnings()).toEqual([]);
+      });
+
+      it('boundary: a session with no workers', async () => {
+        const result = await run(
+          [buildPersistedQuickSession({ id: 's1', locationPath: '/folders/s1', serverPid: 12345, workers: [] })],
+          { '/folders/s1': { outcome: 'missing' } },
+        );
+
+        expect((await result.sessionRepository.findById('s1'))?.pausedAt).toBeDefined();
+        expect(result.deleteSpy).not.toHaveBeenCalled();
+      });
+
+      it('handles ok, missing, already paused and orphaned rows together', async () => {
+        const pausedAt = '2024-01-01T01:00:00.000Z';
+        const paused: PersistedSession = { ...deadSession('paused'), serverPid: null, pausedAt, pausedOrigin: 'user' };
+        const orphaned: PersistedSession = { ...deadSession('orphaned'), recoveryState: 'orphaned' };
+        const missing = { outcome: 'missing' as const };
+        const result = await run(
+          [deadSession('ok'), deadSession('gone'), paused, orphaned],
+          { '/folders/gone': missing, '/folders/paused': missing, '/folders/orphaned': missing },
+        );
+
+        expect(result.autoResume).toEqual(['ok']);
+        expect((await result.sessionRepository.findById('ok'))?.pausedAt).toBeUndefined();
+        expect((await result.sessionRepository.findById('gone'))?.pausedAt).toBeDefined();
+        expect((await result.sessionRepository.findById('paused'))?.pausedAt).toBe(pausedAt);
+        expect((await result.sessionRepository.findById('paused'))?.pausedOrigin).toBe('user');
+        expect((await result.sessionRepository.findById('orphaned'))?.pausedAt).toBeUndefined();
+        expect(result.deleteSpy).not.toHaveBeenCalled();
+        expect(pausedWarnings()).toHaveLength(1);
+      });
     });
 
     it('should kill orphan worker processes before marking session as paused', async () => {
@@ -880,25 +995,6 @@ describe('SessionInitializationService', () => {
       expect(thrown).toBeUndefined();
       expect(count).toBe(0);
     });
-
-    it('defaults to the real sweepOrphanProcesses when sweepImpl is not provided', async () => {
-      // Sanity check that the default wiring (opts.sweepImpl ?? sweepOrphanProcesses)
-      // is actually in place -- exercised with a username equal to the
-      // server-process user so `shouldElevateForUser` bypasses elevation and
-      // this stays a fast, local `sh -c` invocation with no real orphan
-      // candidates (a fresh random sessionId matches nothing in /proc).
-      const session = buildPersistedQuickSession({
-        id: `sweep-default-${Date.now()}`,
-        locationPath: '/some/path',
-      });
-
-      const count = await SessionInitializationService.sweepSessionProcesses(
-        session,
-        async () => os.userInfo().username,
-      );
-
-      expect(count).toBe(0);
-    });
   });
 
   // ============================================================
@@ -1080,72 +1176,119 @@ describe('SessionInitializationService', () => {
   });
 
   describe('cleanupOrphanProcesses (via initialize)', () => {
-    // cleanupOrphanProcesses only removes paused worktree sessions whose
-    // serverPid is still set to a dead pid (initializeSessions preserves
-    // sessions with pausedAt set, so they survive into cleanupOrphanProcesses).
-    it('should delete orphan session without enqueueing cleanup job when dataScope is missing', async () => {
-      // An orphaned paused worktree session owned by a dead server, missing
-      // dataScope (legacy/unbackfilled row). `cleanupOrphanProcesses` must
-      // delete the DB row but must NOT enqueue a CLEANUP_SESSION_OUTPUTS
-      // job — falling back to _quick/ would risk cross-scope deletion.
-      const orphanWorktreeNoScope: PersistedSession = {
-        id: 'orphan-worktree-no-scope',
-        type: 'worktree',
-        locationPath: '/some/path',
-        repositoryId: 'repo-1',
-        worktreeId: 'main',
-        serverPid: 88888, // dead pid (not marked alive)
-        pausedAt: '2024-01-01T01:00:00.000Z', // paused → preserved by initializeSessions
-        createdAt: '2026-01-01T00:00:00.000Z',
-        workers: [],
-        // dataScope intentionally undefined → orphan with no scope
-      };
-
-      const { service, sessionRepository, jobQueue } = createService({
-        sessions: [orphanWorktreeNoScope],
+    it('counts the rows that hold no server pid on its closing line, with no line for each', async () => {
+      const quick = (id: string, extra: { serverPid: number | null; pausedAt?: string }) =>
+        buildPersistedQuickSession({ id, locationPath: `/folders/${id}`, ...extra });
+      const { service } = createService({
+        sessions: [
+          quick('inherited', { serverPid: 12345 }),
+          quick('paused', { serverPid: null, pausedAt: '2026-01-01T00:00:00.000Z' }),
+          quick('cleared-by-shutdown', { serverPid: null }),
+        ],
       });
+      const warnSpy = spyOn(rootLogger, 'warn');
+      const infoSpy = spyOn(rootLogger, 'info');
+      warnSpy.mockClear();
+      infoSpy.mockClear();
 
-      // Sanity check — the session exists before initialize.
-      expect(await sessionRepository.findById('orphan-worktree-no-scope')).not.toBeNull();
+      try {
+        await service.initialize();
 
-      await service.initialize();
-
-      // The session must have been deleted from persistence.
-      expect(await sessionRepository.findById('orphan-worktree-no-scope')).toBeNull();
-
-      // No cleanup job may have been enqueued — we only seeded one session,
-      // so zero calls confirms the scope-missing branch was taken.
-      expect(jobQueue!.enqueue).not.toHaveBeenCalled();
+        expect(warnSpy.mock.calls).toEqual([]);
+        const closing = infoSpy.mock.calls.filter((call) => call[1] === 'Orphan cleanup completed');
+        expect(closing.map((call) => call[0] as unknown)).toEqual([
+          expect.objectContaining({ withoutServerPid: 3 }),
+        ]);
+      } finally {
+        warnSpy.mockRestore();
+        infoSpy.mockRestore();
+      }
     });
 
-    it('should enqueue cleanup job for orphan session with valid dataScope', async () => {
-      // Baseline: when the orphan has a valid scope, we DO enqueue cleanup.
-      // This guards against the fix accidentally becoming a no-op.
-      const orphanWithScope: PersistedSession = {
-        id: 'orphan-with-scope',
-        type: 'worktree',
+    // A session reaches the second branch when initializeSessions left it
+    // untouched (another live server owned it) and its owner has ended since.
+    it('saves a session whose owner server ended during the start as paused, and deletes nothing', async () => {
+      const session = buildPersistedQuickSession({
+        id: 'owner-ended',
         locationPath: '/some/path',
-        repositoryId: 'repo-1',
-        worktreeId: 'main',
-        serverPid: 77777, // dead pid
-        pausedAt: '2024-01-01T01:00:00.000Z', // paused → preserved by initializeSessions
-        createdAt: '2026-01-01T00:00:00.000Z',
-        workers: [],
-        dataScope: 'repository',
-        dataScopeSlug: 'my-repo',
-      };
-
-      const { service, sessionRepository, jobQueue } = createService({
-        sessions: [orphanWithScope],
+        serverPid: 88888,
+        workers: [
+          buildPersistedAgentWorker({ id: 'agent', pid: 1001 }),
+          buildPersistedTerminalWorker({ id: 'terminal', pid: 1002 }),
+          buildPersistedGitDiffWorker({ id: 'diff' }),
+        ],
       });
+      mockProcess.markAlive(1001);
+      mockProcess.markAlive(1002);
+      const swept: string[] = [];
+      const { service, sessionRepository } = createService({
+        sessions: [session],
+        sweepOrphanProcessesImpl: async (sessionId) => {
+          swept.push(sessionId);
+          return { killedCount: 0, raw: okResult() };
+        },
+      });
+      killOwnerAfterFirstCheck(sessionRepository, 88888);
+      const deleteSpy = spyOn(sessionRepository, 'delete');
+      const warnSpy = spyOn(rootLogger, 'warn');
+      warnSpy.mockClear();
 
-      await service.initialize();
+      try {
+        expect(await service.initialize()).toEqual([]);
 
-      // Session removed.
-      expect(await sessionRepository.findById('orphan-with-scope')).toBeNull();
-      // Cleanup enqueued with the scope payload.
-      expect(jobQueue!.enqueue).toHaveBeenCalledTimes(1);
+        const saved = await sessionRepository.findById('owner-ended');
+        expect(saved?.serverPid).toBeNull();
+        expect(saved?.pausedAt).toBeDefined();
+        expect(saved?.pausedOrigin).toBe('server');
+        expect(saved?.workers.map((w) => (w.type === 'agent' || w.type === 'terminal' ? w.pid : 'none'))).toEqual([
+          null,
+          null,
+          'none',
+        ]);
+        expect((await sessionRepository.findPaused()).map((s) => s.id)).toEqual(['owner-ended']);
+        expect(mockProcess.getKilledPids()).toEqual([1001, 1002]);
+        expect(swept).toEqual(['owner-ended']);
+        expect(deleteSpy).not.toHaveBeenCalled();
+        const warnings = warnSpy.mock.calls
+          .map((call) => call[0] as unknown)
+          .filter((fields) => (fields as { event?: string }).event === 'session_paused_at_start');
+        expect(warnings).toEqual([
+          { event: 'session_paused_at_start', sessionId: 'owner-ended', reason: 'owner_server_ended' },
+        ]);
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
+
+    for (const [label, state] of [
+      ['orphaned', { recoveryState: 'orphaned', orphanedAt: 1, orphanedReason: 'path_resolution_failed' }],
+      ['paused', { pausedAt: '2024-01-01T01:00:00.000Z' }],
+    ] as const) {
+      it(`keeps a ${label} session with a dead serverPid: no delete, no pid signal, marker sweep still runs`, async () => {
+        const session = buildPersistedQuickSession({
+          id: `${label}-kept`,
+          locationPath: '/some/path',
+          serverPid: 88888, // dead
+          workers: [buildPersistedAgentWorker({ id: 'w1', name: 'Agent', agentId: 'claude-code', pid: 1001 })],
+          ...state,
+        });
+        mockProcess.markAlive(1001);
+        const swept: string[] = [];
+        const { service, sessionRepository } = createService({
+          sessions: [session],
+          sweepOrphanProcessesImpl: async (sessionId) => {
+            swept.push(sessionId);
+            return { killedCount: 0, raw: okResult() };
+          },
+        });
+
+        await service.initialize();
+
+        expect(await sessionRepository.findById(`${label}-kept`)).toEqual(session);
+        expect(mockProcess.getKilledPids()).toEqual([]);
+        expect(swept).toEqual([`${label}-kept`]);
+      });
+    }
   });
 });
 
@@ -1165,16 +1308,11 @@ describe('SessionInitializationService integration (real DB → mapper → servi
   });
 
   function createServiceWithRealRepo() {
-    const workerOutputFileManager = createMockWorkerOutputFileManager();
-    const jobQueue = createMockJobQueue();
 
     const service = new SessionInitializationService({
       sessionRepository,
-      pathExists: async () => true,
+      checkFolder: async () => ({ outcome: 'ok' }),
       isSessionInMemory: () => false,
-      workerOutputFileManager,
-      jobQueue,
-      getPathResolverForPersistedSession: () => new SessionDataPathResolver('/test/config/_quick', '/test/config'),
       baseDirForPersistedSession: () => '/test/config/_quick',
       getServerPid: () => TEST_SERVER_PID,
       resolveSpawnUsername: async (createdBy) => createdBy ?? 'test-server-user',
@@ -1234,16 +1372,11 @@ describe('SessionInitializationService integration (real DB → mapper → servi
     function createServiceWithOrphanThrowingBaseDir(
       opts: { throwFor?: Set<string> } = {},
     ) {
-      const workerOutputFileManager = createMockWorkerOutputFileManager();
-      const jobQueue = createMockJobQueue();
 
       const service = new SessionInitializationService({
         sessionRepository,
-        pathExists: async () => true,
+        checkFolder: async () => ({ outcome: 'ok' }),
         isSessionInMemory: () => false,
-        workerOutputFileManager,
-        jobQueue,
-        getPathResolverForPersistedSession: () => new SessionDataPathResolver('/test/config/_quick', '/test/config'),
         baseDirForPersistedSession: (persisted) => {
           if (opts.throwFor?.has(persisted.id)) {
             throw new InvalidSessionDataScopeError(
@@ -1390,12 +1523,10 @@ describe('SessionInitializationService integration (real DB → mapper → servi
   // Issue #2306: findAll()-unreadable rows must survive initialize()
   // ============================================================
 
-  it('T2: preserves an unreadable row when every readable session is orphaned by a missing path (trigger B, sessionsToSave empty)', async () => {
+  it('T2: preserves an unreadable row when every readable session is without a folder', async () => {
     // The only session findAll() can see (the unreadable one is skipped
-    // entirely) has a non-existent locationPath, so it is routed to
-    // orphanSessions and deleted individually -- sessionsToSave ends up
-    // empty. Before the fix this hit saveAll([])'s whole-table-delete
-    // branch, wiping the unreadable row below.
+    // entirely) has a non-existent locationPath, so it is saved as paused on
+    // its own. Nothing may be written that drops the unreadable row below.
     const pathMissingSession = buildPersistedQuickSession({
       id: 'path-missing-2306',
       locationPath: '/nonexistent/2306',
@@ -1404,15 +1535,10 @@ describe('SessionInitializationService integration (real DB → mapper → servi
     await sessionRepository.save(pathMissingSession);
     await seedUnreadableSession(db, 'unreadable-2306-trigger-b');
 
-    const workerOutputFileManager = createMockWorkerOutputFileManager();
-    const jobQueue = createMockJobQueue();
     const service = new SessionInitializationService({
       sessionRepository,
-      pathExists: async () => false,
+      checkFolder: async () => ({ outcome: 'missing' }),
       isSessionInMemory: () => false,
-      workerOutputFileManager,
-      jobQueue,
-      getPathResolverForPersistedSession: () => new SessionDataPathResolver('/test/config/_quick', '/test/config'),
       baseDirForPersistedSession: () => '/test/config/_quick',
       getServerPid: () => TEST_SERVER_PID,
       resolveSpawnUsername: async (createdBy) => createdBy ?? 'test-server-user',
@@ -1421,12 +1547,9 @@ describe('SessionInitializationService integration (real DB → mapper → servi
 
     await service.initialize();
 
-    // The path-missing session was correctly removed as an orphan -- this
-    // is expected, pre-existing behavior, unrelated to this bug.
-    expect(await sessionRepository.findById('path-missing-2306')).toBeNull();
+    expect((await sessionRepository.findById('path-missing-2306'))?.pausedAt).toBeDefined();
 
-    // The unreadable row -- and its worker -- must survive even though
-    // sessionsToSave ended up empty.
+    // The unreadable row -- and its worker -- must survive.
     const row = await db
       .selectFrom('sessions')
       .where('id', '=', 'unreadable-2306-trigger-b')
@@ -1505,10 +1628,9 @@ describe('SessionInitializationService integration (real DB → mapper → servi
   });
 });
 
-describe('SessionInitializationService orphan cleanup transaction (real DB, real JobQueue)', () => {
+describe('SessionInitializationService saves at start (real DB)', () => {
   let db: Kysely<Database>;
   let sessionRepository: SqliteSessionRepository;
-  let jobQueue: RealJobQueue;
 
   // A statement issued on the shared connection from inside an open
   // transaction body never completes (single connection behind a mutex), so a
@@ -1523,7 +1645,6 @@ describe('SessionInitializationService orphan cleanup transaction (real DB, real
     resetProcessMock();
     db = await createDatabaseForTest();
     sessionRepository = new SqliteSessionRepository(db);
-    jobQueue = new RealJobQueue(db);
   });
 
   afterEach(async () => {
@@ -1537,12 +1658,9 @@ describe('SessionInitializationService orphan cleanup transaction (real DB, real
   function createService(options: { withDb: boolean }) {
     return new SessionInitializationService({
       sessionRepository,
-      pathExists: async () => true,
+      checkFolder: async () => ({ outcome: 'ok' }),
       isSessionInMemory: () => false,
-      workerOutputFileManager: createMockWorkerOutputFileManager(),
-      jobQueue,
       db: options.withDb ? db : null,
-      getPathResolverForPersistedSession: () => new SessionDataPathResolver('/test/config/_quick', '/test/config'),
       baseDirForPersistedSession: () => '/test/config/_quick',
       getServerPid: () => TEST_SERVER_PID,
       resolveSpawnUsername: async (createdBy) => createdBy ?? 'test-server-user',
@@ -1550,80 +1668,26 @@ describe('SessionInitializationService orphan cleanup transaction (real DB, real
     });
   }
 
-  // A paused quick session owned by a dead server: preserved by
-  // initializeSessions, removed by cleanupOrphanProcesses.
-  async function seedOrphan(id: string): Promise<void> {
-    await sessionRepository.save(buildPersistedQuickSession({
-      id,
-      locationPath: '/some/path',
-      serverPid: 88888,
-      pausedAt: '2024-01-01T01:00:00.000Z',
-    }));
-  }
+  for (const withDb of [true, false]) {
+    it(`keeps a session whose owner server ended during the start (${withDb ? 'one transaction' : 'no database handle'})`, async () => {
+      await sessionRepository.save(buildPersistedQuickSession({
+        id: 'owner-ended',
+        locationPath: '/some/path',
+        serverPid: 88888,
+        workers: [buildPersistedAgentWorker({ id: 'owner-ended-agent', pid: null })],
+      }));
+      killOwnerAfterFirstCheck(sessionRepository, 88888);
 
-  async function cleanupJobTypes(): Promise<string[]> {
-    const rows = await db.selectFrom('jobs').select('type').execute();
-    return rows.map((r) => r.type);
-  }
+      expect(await settle(createService({ withDb }).initialize())).not.toBe('hung');
 
-  it('deletes the row and enqueues exactly one cleanup job, waking the queue once after the delete', async () => {
-    await seedOrphan('orphan-ok');
-    const events: string[] = [];
-    const realDelete = sessionRepository.delete.bind(sessionRepository);
-    spyOn(sessionRepository, 'delete').mockImplementation(async (id, executor) => {
-      await realDelete(id, executor);
-      events.push('delete-resolved');
+      const paused = await sessionRepository.findPaused();
+      expect(paused.map((s) => s.id)).toEqual(['owner-ended']);
+      expect(paused[0].pausedAt).toBeDefined();
+      expect(paused[0].workers.map((w) => w.id)).toEqual(['owner-ended-agent']);
+      // No cleanup of the session's output is scheduled.
+      expect(await db.selectFrom('jobs').select('type').execute()).toEqual([]);
     });
-    spyOn(jobQueue, 'wake').mockImplementation(() => { events.push('wake'); });
-
-    expect(await settle(createService({ withDb: true }).initialize())).not.toBe('hung');
-
-    expect(await sessionRepository.findById('orphan-ok')).toBeNull();
-    expect(await cleanupJobTypes()).toEqual([JOB_TYPES.CLEANUP_SESSION_OUTPUTS]);
-    // An enqueue on a transaction emits nothing itself, so the single wake is
-    // the post-commit one.
-    expect(events).toEqual(['delete-resolved', 'wake']);
-  });
-
-  it('rolls the cleanup job back when the row delete fails (no job for a session that is still there)', async () => {
-    await seedOrphan('orphan-delete-fails');
-    spyOn(sessionRepository, 'delete').mockRejectedValue(new Error('injected delete failure'));
-
-    expect(await settle(createService({ withDb: true }).initialize().catch((err: unknown) => err))).toEqual(new Error('injected delete failure'));
-
-    expect(await sessionRepository.findById('orphan-delete-fails')).not.toBeNull();
-    expect(await cleanupJobTypes()).toEqual([]);
-  });
-
-  it('keeps the row when the enqueue fails (the row is no longer deleted first)', async () => {
-    await seedOrphan('orphan-enqueue-fails');
-    spyOn(jobQueue, 'enqueue').mockRejectedValue(new Error('injected enqueue failure'));
-
-    expect(await settle(createService({ withDb: true }).initialize().catch((err: unknown) => err))).toEqual(new Error('injected enqueue failure'));
-
-    expect(await sessionRepository.findById('orphan-enqueue-fails')).not.toBeNull();
-    expect(await cleanupJobTypes()).toEqual([]);
-  });
-
-  it('without an injected database falls back to the two separate writes and warns', async () => {
-    await seedOrphan('orphan-no-db');
-    const warnSpy = spyOn(rootLogger, 'warn');
-    // An earlier file's unrestored spy on the same method is returned as-is with
-    // its accumulated calls; count only the calls made from here.
-    warnSpy.mockClear();
-    try {
-      await createService({ withDb: false }).initialize();
-
-      expect(await sessionRepository.findById('orphan-no-db')).toBeNull();
-      expect(await cleanupJobTypes()).toEqual([JOB_TYPES.CLEANUP_SESSION_OUTPUTS]);
-      const fallbackWarns = warnSpy.mock.calls.filter((call) =>
-        JSON.stringify(call).includes('not atomic'),
-      );
-      expect(fallbackWarns).toHaveLength(1);
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
+  }
 
   // ============================================================
   // Issue #2306: findAll()-unreadable rows must survive

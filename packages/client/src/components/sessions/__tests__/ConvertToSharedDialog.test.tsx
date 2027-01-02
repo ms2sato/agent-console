@@ -251,16 +251,16 @@ describe('ConvertToSharedDialog', () => {
       expect(screen.getByText('Only the session owner can convert it')).toBeTruthy();
     });
 
+    const CONFLICT_TITLE = 'This request could not run because of another request.';
+
     it('conflict (another conversion won): says nothing was changed', async () => {
       renderDialog();
       await clickConvert();
       await answer(409, { error: 'Session s was changed by another request', code: 'session_conversion_conflict' });
 
-      expect(await screen.findByText('Another request changed this session at the same time.')).toBeTruthy();
+      expect(await screen.findByText(CONFLICT_TITLE)).toBeTruthy();
       expect(screen.getByText(/Nothing was changed by this request/)).toBeTruthy();
     });
-
-    const CONFLICT_TITLE = 'Another request changed this session at the same time.';
 
     async function answerConflict(extra: Record<string, unknown>) {
       renderDialog();
@@ -296,6 +296,15 @@ describe('ConvertToSharedDialog', () => {
       expect(region.textContent).not.toMatch(/Nothing was changed/);
     });
 
+    it('conflict (the session is busy): shows the server text below the heading', async () => {
+      const serverText = 'Session s is busy with another request: the session is being resumed';
+      const region = await answerConflict({ error: serverText });
+
+      expect(region.textContent).toBe(
+        `${CONFLICT_TITLE}Nothing was changed by this request. Check the session and try again. (${serverText})`,
+      );
+    });
+
     it('conflict (already shared): says the session is already shared', async () => {
       renderDialog();
       await clickConvert();
@@ -322,7 +331,7 @@ describe('ConvertToSharedDialog', () => {
 
       expect(screen.getByText(STILL_PERSONAL)).toBeTruthy();
       expect(screen.getByText(REASON)).toBeTruthy();
-      expect(region.textContent).not.toMatch(/paused|Another request changed|Nothing was changed/);
+      expect(region.textContent).not.toMatch(/paused|This request could not run|Nothing was changed/);
       expect(pending.length).toBe(1);
     });
 
@@ -344,7 +353,7 @@ describe('ConvertToSharedDialog', () => {
       expect(screen.getByText(STILL_PERSONAL)).toBeTruthy();
       expect(screen.getByText(REASON)).toBeTruthy();
       expect(screen.getByText(PAUSED_NOTE)).toBeTruthy();
-      expect(region.textContent).not.toMatch(/Another request changed|Nothing was changed/);
+      expect(region.textContent).not.toMatch(/This request could not run|Nothing was changed/);
     });
 
     it.each([
@@ -363,7 +372,7 @@ describe('ConvertToSharedDialog', () => {
       await clickConvert();
       await answer(409, { error: 'Conflict' });
 
-      expect(await screen.findByText('Another request changed this session at the same time.')).toBeTruthy();
+      expect(await screen.findByText(CONFLICT_TITLE)).toBeTruthy();
       expect(screen.getByText('Nothing was changed by this request. Check the session and try again. (Conflict)')).toBeTruthy();
     });
 
@@ -713,7 +722,7 @@ describe('ConvertToSharedDialog', () => {
       await clickConvert();
       await answer(409, { error: 'busy', code: 'session_conversion_conflict' });
 
-      expect(await screen.findByText('Another request changed this session at the same time.')).toBeTruthy();
+      expect(await screen.findByText('This request could not run because of another request.')).toBeTruthy();
     });
   });
 });

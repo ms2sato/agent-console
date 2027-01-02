@@ -21,6 +21,7 @@ import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { onApiError } from '../../lib/error-handler.js';
 import type { AppBindings } from '../../app-context.js';
 import { reviewQueue } from '../review-queue.js';
+import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
 const TEST_CONFIG_DIR = '/test/config';
 const ptyFactory = createMockPtyFactory(30000);
@@ -40,6 +41,7 @@ describe('review-queue PTY nudges: exact bytes', () => {
     ptyFactory.reset();
     resetGitMocks();
     const manager = await SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
       sessionRepository: new SqliteSessionRepository(getDatabase()),
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       pathExists: async () => true,
@@ -81,7 +83,8 @@ describe('review-queue PTY nudges: exact bytes', () => {
   /** The text is typed before the response; the Enter follows. */
   async function expectTyped(text: string) {
     expect(pty.writtenData.slice(from)).toEqual([text]);
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    // Wait for the Enter itself: a fixed pause close to its delay loses on a loaded host.
+    for (let i = 0; i < 400 && pty.writtenData.length < from + 2; i++) await new Promise((resolve) => setTimeout(resolve, 5));
     expect(pty.writtenData.slice(from)).toEqual([text, '\r']);
   }
 

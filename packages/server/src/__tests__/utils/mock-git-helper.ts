@@ -22,7 +22,7 @@ import { join } from 'path';
 // Import and re-export the real GitError class from the git module.
 // This ensures instanceof checks work correctly in tests, because both the test code
 // and the mocked module use the same GitError class.
-import { GitError } from '../../lib/git.js';
+import { GIT_UNSET_LOCATION_ENV, GitError } from '../../lib/git.js';
 export { GitError };
 
 // Type definitions for mock functions.
@@ -91,6 +91,7 @@ export const mockGit = {
   // Branch operations
   getCurrentBranch: mock(() => Promise.resolve('main')) as Mock<AsyncStringFn>,
   listLocalBranches: mock(() => Promise.resolve(['main'])) as Mock<AsyncStringArrayFn>,
+  listLocalBranchesOrThrow: mock(() => Promise.resolve(['main'])) as Mock<AsyncStringArrayFn>,
   listRemoteBranches: mock(() => Promise.resolve(['origin/main'])) as Mock<AsyncStringArrayFn>,
   listAllBranches: mock(() => Promise.resolve(['main'])) as Mock<AsyncStringArrayFn>,
   getDefaultBranch: mock(() => Promise.resolve('main')) as Mock<AsyncStringNullFn>,
@@ -169,6 +170,7 @@ export const mockGit = {
 
 // Register mock once at module load time
 mock.module('../../lib/git.js', () => ({
+  GIT_UNSET_LOCATION_ENV,
   ...mockGit,
   GitError,
 }));
@@ -184,6 +186,7 @@ export function resetGitMocks(): void {
   mockGit.gitRefExists.mockReset();
   mockGit.getCurrentBranch.mockReset();
   mockGit.listLocalBranches.mockReset();
+  mockGit.listLocalBranchesOrThrow.mockReset();
   mockGit.listRemoteBranches.mockReset();
   mockGit.listAllBranches.mockReset();
   mockGit.getDefaultBranch.mockReset();
@@ -221,6 +224,7 @@ export function resetGitMocks(): void {
   mockGit.gitRefExists.mockImplementation(() => Promise.resolve(false));
   mockGit.getCurrentBranch.mockImplementation(() => Promise.resolve('main'));
   mockGit.listLocalBranches.mockImplementation(() => Promise.resolve(['main']));
+  mockGit.listLocalBranchesOrThrow.mockImplementation(() => Promise.resolve(['main']));
   mockGit.listRemoteBranches.mockImplementation(() => Promise.resolve(['origin/main']));
   mockGit.listAllBranches.mockImplementation(() => Promise.resolve(['main']));
   mockGit.getDefaultBranch.mockImplementation(() => Promise.resolve('main'));

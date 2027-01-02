@@ -425,6 +425,7 @@ describe('Client-Server Boundary: create_timer targeting an embedded-agent worke
     });
 
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager: await RepositoryManager.create({ jobQueue }),
       agentManager,

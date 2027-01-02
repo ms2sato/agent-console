@@ -29,6 +29,7 @@ import { Spinner, ButtonSpinner } from '../components/ui/Spinner';
 import { CreatorBadge } from '../components/sessions/CreatorBadge';
 import { HookCommandFailureDialog } from '../components/repositories/HookCommandFailureDialog';
 import { EndSessionDialog } from '../components/sessions/EndSessionDialog';
+import { ManagedSessionNotice, useHasManagedSessionAt } from '../components/sessions/ManagedSessionNotice';
 import { hasVSCode } from '../lib/capabilities';
 import {
   AlertDialog,
@@ -178,10 +179,13 @@ function SessionStopResultItem({ task }: { task: SessionStopTask }) {
   const name = task.sessionTitle || 'this session';
 
   // One auto-dismiss timer per result line (a timer subscription, cleared on unmount).
+  // Held while a resume is pending or its error is shown: the dialog lives in this line.
+  const isHeld = resumeMutation.isPending || errorDialogProps.open;
   useEffect(() => {
+    if (isHeld) return;
     const timeoutId = setTimeout(() => removeTask(task.sessionId), RESULT_AUTO_DISMISS_MS);
     return () => clearTimeout(timeoutId);
-  }, [task, removeTask]);
+  }, [task, removeTask, isHeld]);
 
   return (
     <div
@@ -901,6 +905,7 @@ export function WorktreeRow({ worktree, session, pausedSession, repositoryId, is
   const [endSessionOpen, setEndSessionOpen] = useState(false);
   // End applies to whichever session this worktree has, live or paused.
   const endableSession = session ?? pausedSession;
+  const hasManagedSession = useHasManagedSessionAt(worktree.path);
   const { errorDialogProps, showError } = useErrorDialog();
   const { tasks: deletionTasks, addTask } = useWorktreeDeletionTasksContext();
   const isDeleting = deletionTasks.some(
@@ -1134,13 +1139,16 @@ export function WorktreeRow({ worktree, session, pausedSession, repositoryId, is
         confirmLabel={deleteConfirmType === 'force' ? 'Force Delete' : 'Delete'}
         variant="danger"
         onConfirm={() => executeDelete(deleteConfirmType === 'force' || session !== undefined)}
-      />
+      >
+        <ManagedSessionNotice managedByConfig={hasManagedSession} />
+      </ConfirmDialog>
       {endableSession && (
         <EndSessionDialog
           open={endSessionOpen}
           onOpenChange={setEndSessionOpen}
           sessionId={endableSession.id}
           sessionTitle={endableSession.title || worktree.branch}
+          session={endableSession}
         />
       )}
       <ErrorDialog {...errorDialogProps} />
@@ -1262,7 +1270,9 @@ export function SessionCard({ session }: SessionCardProps) {
         confirmLabel="Stop"
         variant="danger"
         onConfirm={handleConfirmStop}
-      />
+      >
+        <ManagedSessionNotice managedByConfig={session.managedByConfig} />
+      </ConfirmDialog>
     </>
   );
 }

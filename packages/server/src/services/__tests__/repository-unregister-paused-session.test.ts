@@ -23,6 +23,8 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import * as fs from 'fs';
 import { setupMemfs, cleanupMemfs, createMockGitRepoFiles } from '../../__tests__/utils/mock-fs-helper.js';
+// Registers the git mock this file needs; without it, it depends on an earlier file.
+import { resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
 import {
   createTestContext,
   shutdownAppContext,
@@ -44,6 +46,7 @@ describe('unregisterRepository refuses a repository with a paused session, and r
       ...createMockGitRepoFiles(REPO_PATH),
     });
     process.env.AGENT_CONSOLE_HOME = TEST_CONFIG_DIR;
+    resetGitMocks();
   });
 
   afterEach(async () => {

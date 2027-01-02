@@ -32,6 +32,7 @@ import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import { SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
 import type { SessionManager } from '../session-manager.js';
+import type { PauseOrigin } from '../../repositories/persisted-types.js';
 import type { AppServerMessage, WorktreeDeletePayload } from '@agent-console/shared';
 import { getRepositoriesDir } from '../../lib/config.js';
 import { deleteWorktree, type DeleteWorktreeDeps } from '../worktree-deletion-service.js';
@@ -158,7 +159,7 @@ describe('SessionManager: a pause and a deletion of one session', () => {
       const session = await createSession(manager);
       const sockets = watchSockets(manager);
 
-      const pausing = manager.pauseSession(session.id);
+      const pausing = manager.pauseSession(session.id, 'user');
       await entered.opened;
       const refused = await outcomeOf(manager[method](session.id));
       released.open();
@@ -198,7 +199,7 @@ describe('SessionManager: a pause and a deletion of one session', () => {
 
     const deleting = manager.deleteSession(session.id);
     await entered.opened;
-    const refused = await outcomeOf(manager.pauseSession(session.id));
+    const refused = await outcomeOf(manager.pauseSession(session.id, 'user'));
     const rowWhileDeleting = await sessionRow(session.id);
     released.open();
 
@@ -216,7 +217,7 @@ describe('SessionManager: a pause and a deletion of one session', () => {
   it('deleteSession still answers false for a paused session', async () => {
     const manager = await createManager();
     const session = await createSession(manager);
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
 
     expect(await manager.deleteSession(session.id)).toBe(false);
     expect(await sessionRow(session.id)).toBeDefined();
@@ -236,7 +237,7 @@ describe('SessionManager: a pause and a deletion of one session', () => {
     deleteRow.mockRestore();
     expectNothingHeld(manager, session.id);
 
-    expect((await manager.pauseSession(session.id)).paused).toBe(true);
+    expect((await manager.pauseSession(session.id, 'user')).paused).toBe(true);
     expectNothingHeld(manager, session.id);
   });
 
@@ -269,7 +270,7 @@ describe('SessionManager: a pause and a deletion of one session', () => {
     const session = await createSession(manager);
 
     expect(manager.acquireSessionLifecycleLock(session.id, 'conversion')).toBe(true);
-    expect((await manager.pauseSession(session.id)).paused).toBe(true);
+    expect((await manager.pauseSession(session.id, 'user')).paused).toBe(true);
     manager.releaseSessionLifecycleLock(session.id);
     expectNothingHeld(manager, session.id);
   });
@@ -290,12 +291,74 @@ describe('SessionManager: a pause and a deletion of one session', () => {
 
     const deleting = manager.forceDeleteSessionAsDeletionLockHolder(session.id);
     await entered.opened;
-    const refused = await outcomeOf(manager.pauseSession(session.id));
+    const refused = await outcomeOf(manager.pauseSession(session.id, 'user'));
     released.open();
 
     expect(await deleting).toBe(true);
     expect(refused.error).toBeInstanceOf(SessionDeletingError);
     expectNothingHeld(manager, session.id);
+  });
+
+  describe('a pause that joins one in flight', () => {
+    /** A pause by `first`, held at its pause command until `finish` is called. */
+    async function pauseInFlight(first: PauseOrigin, options: Parameters<typeof createManager>[0] = {}) {
+      const entered = gate();
+      const released = gate();
+      const manager = await createManager({
+        executeHookCommand: async () => {
+          entered.open();
+          await released.opened;
+          return { success: true };
+        },
+        ...options,
+      });
+      const session = await createSession(manager);
+      const pausing = manager.pauseSession(session.id, first);
+      await entered.opened;
+      return { manager, sessionId: session.id, pausing, finish: released.open };
+    }
+
+    for (const [first, joiners, stands] of [
+      ['server', ['user'], 'user'],
+      ['server', ['agent'], 'agent'],
+      ['server', ['server'], 'server'],
+      ['agent', ['user'], 'user'],
+      ['agent', ['server'], 'agent'],
+      ['user', ['agent'], 'user'],
+      ['user', ['server'], 'user'],
+      ['server', ['agent', 'user'], 'user'],
+      ['server', ['user', 'agent'], 'user'],
+    ] as const) {
+      it(`records ${stands} when ${joiners.join(' then ')} joins a pause by ${first}`, async () => {
+        const p = await pauseInFlight(first);
+        const joined = joiners.map((origin) => p.manager.pauseSession(p.sessionId, origin));
+        p.finish();
+
+        // The row says it by the time any of them is answered, the first caller included.
+        await p.pausing;
+        const atFirst = await sessionRow(p.sessionId);
+        await Promise.all(joined);
+
+        expect(atFirst?.paused_origin).toBe(stands);
+        expect((await sessionRow(p.sessionId))?.paused_origin).toBe(stands);
+        expect((await sessionRow(p.sessionId))?.paused_at).toBe(atFirst?.paused_at);
+        expectNothingHeld(p.manager, p.sessionId);
+      });
+    }
+
+    it('writes nothing about a joiner when the pause fails', async () => {
+      const p = await pauseInFlight('server');
+      const save = spyOn(sessionRepository, 'save').mockRejectedValue(new Error('disk full'));
+      const write = spyOn(sessionRepository, 'setPauseOrigin');
+      const joined = outcomeOf(p.manager.pauseSession(p.sessionId, 'user'));
+      p.finish();
+
+      expect((await outcomeOf(p.pausing)).error).toBeInstanceOf(Error);
+      expect((await joined).error).toBeInstanceOf(Error);
+      expect(write).not.toHaveBeenCalled();
+      expect((await sessionRow(p.sessionId))?.paused_origin).toBeNull();
+      save.mockRestore();
+    });
   });
 
   describe('worktree removal', () => {
@@ -371,7 +434,7 @@ describe('SessionManager: a pause and a deletion of one session', () => {
         const { deps, worktreeService } = removalDeps(manager, { registered });
         const killWorkers = spyOn(manager, 'killSessionWorkers');
 
-        const { pausing, release } = await pauseCommand.start(() => manager.pauseSession(session.id));
+        const { pausing, release } = await pauseCommand.start(() => manager.pauseSession(session.id, 'user'));
         const refused = await remove(deps);
         release();
 
@@ -404,7 +467,7 @@ describe('SessionManager: a pause and a deletion of one session', () => {
       const acquire = spyOn(manager, 'acquireSessionDeletionLock');
       const killWorkers = spyOn(manager, 'killSessionWorkers');
 
-      const { pausing, release } = await pauseCommand.start(() => manager.pauseSession(second.id));
+      const { pausing, release } = await pauseCommand.start(() => manager.pauseSession(second.id, 'user'));
       const refused = await remove(deps);
 
       expect(refused.errorType).toBe('conflict');
@@ -427,7 +490,7 @@ describe('SessionManager: a pause and a deletion of one session', () => {
       const manager = await createManager({ executeHookCommand: pauseCommand.executeHookCommand });
       const session = await createSession(manager);
 
-      const { pausing, release } = await pauseCommand.start(() => manager.pauseSession(session.id));
+      const { pausing, release } = await pauseCommand.start(() => manager.pauseSession(session.id, 'user'));
       expect(() => manager.acquireSessionDeletionLock(session.id)).toThrow(SessionPausingError);
       release();
       await pausing;
@@ -451,7 +514,7 @@ describe('SessionManager: a pause and a deletion of one session', () => {
       const removing = remove(deps);
       await entered.opened;
       expect(manager.isDeleting(session.id)).toBe(false);
-      const refused = await outcomeOf(manager.pauseSession(session.id));
+      const refused = await outcomeOf(manager.pauseSession(session.id, 'user'));
       released.open();
 
       expect((await removing).success).toBe(true);
@@ -472,7 +535,7 @@ describe('SessionManager: a pause and a deletion of one session', () => {
       registerWorktreeDeleteJobHandler(jobQueue, { deletionDeps: deps, broadcastToApp: (msg) => broadcasts.push(msg) });
       const handler = register.mock.calls[0]![1] as (payload: WorktreeDeletePayload) => Promise<void>;
 
-      const { pausing, release } = await pauseCommand.start(() => manager.pauseSession(session.id));
+      const { pausing, release } = await pauseCommand.start(() => manager.pauseSession(session.id, 'user'));
       const job = await outcomeOf(
         handler({ jobId: 'task-1', repoId: 'repo-1', worktreePath: worktreePath(), force: true, requestUsername: null }),
       );

@@ -186,6 +186,7 @@ describe('Bootstrap config: the restart prompt on the real delivery seam', () =>
           bindings,
           sessionRepository: ctx.sessionRepository,
           sessionManager: ctx.sessionManager,
+          interSessionMessageService: ctx.interSessionMessageService,
           repositoryManager: ctx.repositoryManager,
           agentDirectory: ctx.agentDirectory,
           worktreeService: ctx.worktreeService,

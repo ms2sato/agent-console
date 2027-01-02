@@ -380,7 +380,6 @@ Re-running:
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; any machine with bun).
 
-
 ## Additional Verification: Session Bun Working-Directory Smoke
 
 PRs touching how a session's Bun processes are started must run `bun run build && bun scripts/smoke/check-session-bun-cwd.ts` locally before pushing: `packages/shared/src/utils/sandbox-shim.ts`, `packages/shared/src/utils/session-bun-flags.ts`, `packages/server/src/services/embedded-agent-loop-command.ts`, the loop spawn in `packages/server/src/services/embedded-agent-worker-service.ts`, `prepareSrtInvocation` in `packages/embedded-agent/src/sandbox-srt-wrap.ts`, the wrapped-command path in `packages/server/src/services/caller-command-execution.ts`, `packages/embedded-agent/src/session-directory.ts`, or a change of the Bun or `@anthropic-ai/sandbox-runtime` version.
@@ -399,3 +398,11 @@ Re-running:
 - `--keep` leaves the scratch directory (`AC_SMOKE_KEEP=1` for the CI wrapper), `--scratch <dir>` places it, `--only loop` / `--only gateway` runs one half (the wrap reached through a worker then has no control).
 
 **Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; a machine with the tools above).
+
+## Additional Verification: `claude-sdk` Background-Task Result Smoke
+
+PRs touching which `result` ends a turn in `packages/embedded-agent/src/sdk-engine.ts` (`isAnothersResult`, the silence timer, `pushUserMessage`), or bumping the SDK or the supported CLI version, must run `bun scripts/smoke/check-claude-sdk-background-result.ts` locally before pushing. A real `SdkEngine` drives the real CLI against the stub API: a resume with a stopped background task, and a message sent while the CLI writes its reply to a finished task. Each later message must get its own answer and that answer's result before `state: idle`; a run in which the CLI sends no result of its own for the task exits 2.
+
+**Free (stub API, not billed; needs `claude` on `PATH`).** The CLI runs with an allowlisted environment and a scratch HOME; request bodies and paths are never printed. Claude Code 2.1.238 is not measured.
+
+**Verification tier (Discipline 4 of `os-environment-coupling.md`):** Unprivileged (no tier-2/3/4 residue; any machine with bun and the CLI).

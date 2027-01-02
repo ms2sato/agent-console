@@ -285,7 +285,7 @@ describe('SessionPage convert-to-shared dialog', () => {
     });
     expect(await screen.findByText(/the copy timed out/)).toBeTruthy();
     expect(screen.getByText('The conversion did not complete. The session is still a personal session.')).toBeTruthy();
-    expect(screen.queryByText('Another request changed this session at the same time.')).toBeNull();
+    expect(screen.queryByText('This request could not run because of another request.')).toBeNull();
 
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Close' }));

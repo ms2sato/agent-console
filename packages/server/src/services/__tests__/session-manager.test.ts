@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, mock, spyOn, setSystemTime } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock, spyOn, setSystemTime, jest } from 'bun:test';
 import * as fs from 'fs';
 import { JOB_TYPES } from '@agent-console/shared';
 import type { AgentWorker, CreateSessionRequest, CreateWorkerParams, Session, Worker } from '@agent-console/shared';
@@ -10,7 +10,7 @@ import { defaultRepositoryLookup, defaultRepositoryEnvLookup, makeRepositoryEnvL
 import { initializeDatabase, closeDatabase, getDatabase } from '../../database/connection.js';
 import { AgentManager, CLAUDE_CODE_AGENT_ID } from '../agent-manager.js';
 import { SqliteAgentRepository } from '../../repositories/sqlite-agent-repository.js';
-import { RepositoryNotFoundError, SessionDeletingError, ValidationError } from '../../lib/errors.js';
+import { RepositoryNotFoundError, SessionDeletingError, SessionFolderUnavailableError, ValidationError } from '../../lib/errors.js';
 import type { PersistedWorker } from '../../repositories/persisted-types.js';
 import { JobQueue } from '../../jobs/index.js';
 import type { PtyProvider, PtySpawnOptions } from '../../lib/pty-provider.js';
@@ -157,7 +157,7 @@ describe('SessionManager', () => {
 
       expect(await manager.getWorkerRepositoryEnvVars(session.id)).toEqual({ CLAUDE_CONFIG_DIR: '/srv/claude' });
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       expect(manager.getSession(session.id)).toBeUndefined();
       expect(await manager.getWorkerRepositoryEnvVars(session.id)).toEqual({ CLAUDE_CONFIG_DIR: '/srv/claude' });
@@ -632,6 +632,14 @@ describe('SessionManager', () => {
 
       expect(checkInBackground).toHaveBeenCalledTimes(1);
       expect(checkInBackground.mock.calls[0]![0]).toBe('other');
+    });
+
+    it('marks the sessions isManagedSession names with managedByConfig', async () => {
+      const manager = await getSessionManager({ isManagedSession: () => true });
+
+      const session = await manager.createSession({ type: 'quick', locationPath: '/test/path' });
+
+      expect(session.managedByConfig).toBe(true);
     });
 
     it('should create a new worktree session with correct properties', async () => {
@@ -2048,7 +2056,7 @@ describe('SessionManager', () => {
       expect(embeddedWorker).toBeDefined();
       expect(fakeSpawnAsUserFn).not.toHaveBeenCalled();
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       expect(manager.getSession(session.id)).toBeUndefined();
 
       await manager.resumeSession(session.id);
@@ -3872,6 +3880,13 @@ describe('SessionManager', () => {
   });
 
   describe('sendMessage', () => {
+    // Longer than every delayed write of one message (150ms apart), shorter than the PTY exit timeout.
+    const ALL_DELAYED_WRITES_MS = 1000;
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
     it('should inject content only when no files provided', async () => {
       const manager = await getSessionManager();
       const session = await manager.createSession({
@@ -3935,6 +3950,9 @@ describe('SessionManager', () => {
         agentId: 'claude-code',
       });
       const agentWorker = session.workers.find((w: Worker) => w.type === 'agent')!;
+      const pty = ptyFactory.instances[0];
+      const writtenBefore = pty.writtenData.length;
+      jest.useFakeTimers();
 
       const message = await manager.sendMessage(session.id, null, agentWorker.id, 'check these', [
         { path: '/tmp/file1.txt', mimeType: 'text/plain' },
@@ -3943,13 +3961,16 @@ describe('SessionManager', () => {
       expect(message).not.toBeNull();
 
       // First part is sent immediately
-      const pty = ptyFactory.instances[0];
-      expect(pty.writtenData).toContain('check these');
+      expect(pty.writtenData.slice(writtenBefore)).toEqual(['check these']);
 
-      // Wait for delayed parts (150ms * 3 = content, file1, file2, enter)
-      await new Promise(resolve => setTimeout(resolve, 700));
-      expect(pty.writtenData).toContain('\r/tmp/file1.txt');
-      expect(pty.writtenData).toContain('\r/tmp/file2.txt');
+      // A live worker gets every delayed part, in order, then the final Enter
+      jest.advanceTimersByTime(ALL_DELAYED_WRITES_MS);
+      expect(pty.writtenData.slice(writtenBefore)).toEqual([
+        'check these',
+        '\r/tmp/file1.txt',
+        '\r/tmp/file2.txt',
+        '\r',
+      ]);
     });
 
     it('should inject files only when content is empty', async () => {
@@ -3961,6 +3982,8 @@ describe('SessionManager', () => {
       });
       const agentWorker = session.workers.find((w: Worker) => w.type === 'agent')!;
 
+      jest.useFakeTimers();
+
       const message = await manager.sendMessage(session.id, null, agentWorker.id, '', [
         { path: '/tmp/file1.txt', mimeType: 'text/plain' },
       ]);
@@ -3970,8 +3993,9 @@ describe('SessionManager', () => {
       const pty = ptyFactory.instances[0];
       expect(pty.writtenData).toContain('/tmp/file1.txt');
 
-      // Wait for final Enter
-      await new Promise(resolve => setTimeout(resolve, 300));
+      // Final Enter follows
+      jest.advanceTimersByTime(ALL_DELAYED_WRITES_MS);
+      expect(pty.writtenData.at(-1)).toBe('\r');
     });
 
     it('should return null for non-existent session', async () => {
@@ -3992,6 +4016,7 @@ describe('SessionManager', () => {
       const agentWorker = session.workers.find((w: Worker) => w.type === 'agent')!;
 
       // Send a message with file paths, which schedules delayed writes via setTimeout
+      jest.useFakeTimers();
       const message = await manager.sendMessage(session.id, null, agentWorker.id, 'check these', [
         { path: '/tmp/file1.txt', mimeType: 'text/plain' },
         { path: '/tmp/file2.txt', mimeType: 'text/plain' },
@@ -4004,8 +4029,7 @@ describe('SessionManager', () => {
       // Immediately delete the session before the delayed writes fire
       await manager.deleteSession(session.id);
 
-      // Wait long enough for all delayed writes to have fired (150ms * 4 parts = 600ms)
-      await new Promise(resolve => setTimeout(resolve, 800));
+      jest.advanceTimersByTime(ALL_DELAYED_WRITES_MS);
 
       // No additional PTY writes should have occurred after deletion
       expect(pty.writtenData.length).toBe(writtenCountBeforeDelete);
@@ -4027,6 +4051,7 @@ describe('SessionManager', () => {
       const agentWorker = session.workers.find((w: Worker) => w.type === 'agent')!;
 
       // Send a message with file paths targeting the agent worker, which schedules delayed writes
+      jest.useFakeTimers();
       const message = await manager.sendMessage(session.id, null, agentWorker.id, 'check these', [
         { path: '/tmp/file1.txt', mimeType: 'text/plain' },
         { path: '/tmp/file2.txt', mimeType: 'text/plain' },
@@ -4042,12 +4067,63 @@ describe('SessionManager', () => {
       // Session should still exist (the terminal worker remains)
       expect(manager.getSession(session.id)).toBeDefined();
 
-      // Wait long enough for all delayed writes to have fired (150ms * 4 parts = 600ms)
-      await new Promise(resolve => setTimeout(resolve, 800));
+      jest.advanceTimersByTime(ALL_DELAYED_WRITES_MS);
 
       // No additional PTY writes should have occurred after the worker was deleted
       expect(pty.writtenData.length).toBe(writtenCountBeforeDelete);
     });
+
+    // The worker stays in the session until its PTY has exited, so delayed writes must also
+    // be dropped while an operation that ends the worker is still waiting for that exit.
+    const endingOperations: Array<{
+      name: string;
+      end: (manager: SessionManager, sessionId: string, workerId: string) => Promise<unknown>;
+    }> = [
+      { name: 'the worker is being deleted', end: (m, s, w) => m.deleteWorker(s, w) },
+      { name: 'the session is being deleted', end: (m, s) => m.deleteSession(s) },
+      { name: 'the session is being force-deleted', end: (m, s) => m.forceDeleteSession(s) },
+      { name: 'the session is being paused', end: (m, s) => m.pauseSession(s, 'user') },
+      {
+        // Worktree removal kills the workers under the deletion lock, before any deletion has started.
+        name: "the session's worktree is being removed",
+        end: (m, s) => {
+          m.acquireSessionDeletionLock(s);
+          return m.killSessionWorkers(s).finally(() => m.releaseSessionDeletionLock(s));
+        },
+      },
+    ];
+
+    for (const { name, end } of endingOperations) {
+      it(`should drop delayed writes while ${name} and its PTY has not exited`, async () => {
+        const manager = await getSessionManager();
+        const session = await manager.createSession({
+          type: 'worktree',
+          locationPath: '/test/path',
+          repositoryId: 'repo-1',
+          worktreeId: 'feature-branch',
+          agentId: 'claude-code',
+        });
+        const agentWorker = session.workers.find((w: Worker) => w.type === 'agent')!;
+        const pty = ptyFactory.instances[0];
+        const killCalled = new Promise<void>((resolve) => {
+          pty.kill = () => resolve();
+        });
+        const writtenBefore = pty.writtenData.length;
+        jest.useFakeTimers();
+
+        await manager.sendMessage(session.id, null, agentWorker.id, 'check these', [
+          { path: '/tmp/file1.txt', mimeType: 'text/plain' },
+        ]);
+        const ending = end(manager, session.id, agentWorker.id);
+        await killCalled;
+        jest.advanceTimersByTime(ALL_DELAYED_WRITES_MS);
+
+        expect(pty.writtenData.slice(writtenBefore)).toEqual(['check these']);
+
+        await pty.simulateExit(0);
+        await ending;
+      });
+    }
 
     it('should use injected PtyMessageInjectionService when provided', async () => {
       const injectCalls: Array<{ sessionId: string; workerId: string; content: string; filePaths?: string[]; isAsking?: boolean }> = [];
@@ -4934,12 +5010,11 @@ describe('SessionManager', () => {
         fake.restore();
       });
 
-      it('getAvailableWorker, restoreWorker and createWorker reject with SessionDeletingError while the session is being deleted', async () => {
+      it('restoreWorker and createWorker reject with SessionDeletingError while the session is being deleted', async () => {
         const { manager, session, release, deletion, killSpy } = await holdDeletion('deleteSession');
         const agent = session.workers.find((w: Worker) => w.type === 'agent')!;
         const spawnsBefore = ptyFactory.instances.length;
 
-        await expect(manager.getAvailableWorker(session.id, agent.id)).rejects.toBeInstanceOf(SessionDeletingError);
         await expect(manager.restoreWorker(session.id, agent.id)).rejects.toBeInstanceOf(SessionDeletingError);
         await expect(manager.createWorker(session.id, { type: 'terminal', name: 'Shell' })).rejects.toBeInstanceOf(SessionDeletingError);
         expect(ptyFactory.instances.length).toBe(spawnsBefore);
@@ -5290,7 +5365,7 @@ describe('SessionManager', () => {
       await manager.publishPersistedSessionAsPaused('unknown');
       expect(onSessionPaused).not.toHaveBeenCalled();
 
-      await manager.pauseSession(created.id);
+      await manager.pauseSession(created.id, 'user');
       onSessionPaused.mockClear();
       await manager.publishPersistedSessionAsPaused(created.id);
 
@@ -5307,7 +5382,7 @@ describe('SessionManager', () => {
         worktreeId: 'main',
         agentId: 'claude-code',
       });
-      await manager.pauseSession(created.id);
+      await manager.pauseSession(created.id, 'user');
       const onSessionPaused = mock((_session: unknown) => {});
       manager.setSessionLifecycleCallbacks({ onSessionPaused });
 
@@ -6020,7 +6095,7 @@ describe('SessionManager', () => {
       expect(gitDiffWorker).toBeDefined();
 
       // Pause the session explicitly (auto-resume won't restore it)
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       // Simulate server restart
       const manager2 = await simulateServerRestart();
@@ -6057,7 +6132,7 @@ describe('SessionManager', () => {
       });
 
       // Pause session explicitly so it won't be auto-resumed
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       // Simulate server restart
       const manager2 = await simulateServerRestart();
@@ -6248,7 +6323,7 @@ describe('SessionManager', () => {
       return module.SessionManager.create({ sessionRepository: await createTestSessionRepository(), userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }), pathExists: pathExistsFn, agentManager, mcpTokenRegistry: new McpTokenRegistry(), repositoryLookup: defaultRepositoryLookup, repositoryEnvLookup: defaultRepositoryEnvLookup });
     }
 
-    it('should return null from resumeSession when session path no longer exists', async () => {
+    it('should refuse resumeSession when session path no longer exists', async () => {
       // First, create a session with a manager that says path exists
       const managerForCreate = await getSessionManager();
 
@@ -6269,10 +6344,8 @@ describe('SessionManager', () => {
       // PTY count before resume attempt
       const ptyCountBefore = ptyFactory.instances.length;
 
-      // resumeSession should return null because path no longer exists
-      const result = await managerAfterRestart.resumeSession(session.id);
-
-      expect(result).toBeNull();
+      // resumeSession is refused because the folder is missing
+      await expect(managerAfterRestart.resumeSession(session.id)).rejects.toThrow(SessionFolderUnavailableError);
 
       // No new PTY should be created
       expect(ptyFactory.instances.length).toBe(ptyCountBefore);
@@ -6302,10 +6375,8 @@ describe('SessionManager', () => {
       // PTY count before resume attempt
       const ptyCountBefore = ptyFactory.instances.length;
 
-      // resumeSession should return null because path no longer exists
-      const result = await managerAfterRestart.resumeSession(session.id);
-
-      expect(result).toBeNull();
+      // resumeSession is refused because the folder is missing
+      await expect(managerAfterRestart.resumeSession(session.id)).rejects.toThrow(SessionFolderUnavailableError);
 
       // No new PTY should be created
       expect(ptyFactory.instances.length).toBe(ptyCountBefore);
@@ -6566,8 +6637,8 @@ describe('SessionManager', () => {
 
       await manager.restartAgentWorker(session.id, agentWorker.id, 'fresh', customAgent.id);
 
-      // onSessionUpdated should be called for agent switch
-      expect(onSessionUpdated).toHaveBeenCalledTimes(1);
+      // One for the old terminal's managed stop, one for the agent switch.
+      expect(onSessionUpdated).toHaveBeenCalledTimes(2);
       expect(onSessionUpdated).toHaveBeenCalledWith(
         expect.objectContaining({
           id: session.id,
@@ -6595,8 +6666,8 @@ describe('SessionManager', () => {
 
       await manager.restartAgentWorker(session.id, agentWorker.id, 'fresh');
 
-      // onSessionUpdated should NOT be called when agent stays the same
-      expect(onSessionUpdated).not.toHaveBeenCalled();
+      // Only the old terminal's managed stop: the restart itself broadcasts nothing for the same agent.
+      expect(onSessionUpdated).toHaveBeenCalledTimes(1);
     });
 
     it('should rename branch when branch parameter is provided for worktree session', async () => {
@@ -6680,7 +6751,8 @@ describe('SessionManager', () => {
       await manager.restartAgentWorker(session.id, agentWorker.id, 'fresh', undefined, 'new-branch');
 
       // onSessionUpdated should be called for branch rename
-      expect(onSessionUpdated).toHaveBeenCalledTimes(1);
+      // The managed stop of the old terminal, then the restart's own.
+      expect(onSessionUpdated).toHaveBeenCalledTimes(2);
       expect(onSessionUpdated).toHaveBeenCalledWith(
         expect.objectContaining({
           id: session.id,
@@ -6747,7 +6819,8 @@ describe('SessionManager', () => {
       }
 
       // onSessionUpdated should broadcast the updated worktreeId
-      expect(onSessionUpdated).toHaveBeenCalledTimes(1);
+      // The managed stop of the old terminal, then the restart's own.
+      expect(onSessionUpdated).toHaveBeenCalledTimes(2);
       expect(onSessionUpdated).toHaveBeenCalledWith(
         expect.objectContaining({
           id: session.id,
@@ -6980,7 +7053,7 @@ describe('SessionManager', () => {
         worktreeId: 'feature-branch',
         agentId: 'claude-code',
       });
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       // Confirm session is no longer in memory
       expect(manager.getSession(session.id)).toBeUndefined();
@@ -7126,7 +7199,7 @@ describe('SessionManager', () => {
         return originalKill(...args);
       };
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       // Verify notifySessionPaused was called
       expect(notifySessionPaused).toHaveBeenCalledTimes(1);
@@ -7139,7 +7212,7 @@ describe('SessionManager', () => {
     it('should return false for non-existent session', async () => {
       const manager = await getSessionManager();
 
-      const result = await manager.pauseSession('non-existent');
+      const result = await manager.pauseSession('non-existent', 'user');
       expect(result.paused).toBe(false);
     });
 
@@ -7152,7 +7225,7 @@ describe('SessionManager', () => {
         agentId: 'claude-code',
       });
 
-      const result = await manager.pauseSession(session.id);
+      const result = await manager.pauseSession(session.id, 'user');
       expect(result.paused).toBe(false);
 
       // Session should still be in memory
@@ -7168,7 +7241,7 @@ describe('SessionManager', () => {
         agentId: 'claude-code',
       });
 
-      const result = await manager.pauseSession(session.id);
+      const result = await manager.pauseSession(session.id, 'user');
       expect(result.paused).toBe(false);
 
       // Verify session exists and remains active
@@ -7190,12 +7263,12 @@ describe('SessionManager', () => {
       });
 
       // First pause should succeed
-      const firstPauseResult = await manager.pauseSession(session.id);
+      const firstPauseResult = await manager.pauseSession(session.id, 'user');
       expect(firstPauseResult.paused).toBe(true);
       expect(manager.getSession(session.id)).toBeUndefined();
 
       // Second pause should return false (session is not in memory)
-      const secondPauseResult = await manager.pauseSession(session.id);
+      const secondPauseResult = await manager.pauseSession(session.id, 'user');
       expect(secondPauseResult.paused).toBe(false);
     });
 
@@ -7216,7 +7289,7 @@ describe('SessionManager', () => {
       expect(gitDiffWorker).toBeDefined();
 
       // Pause should succeed
-      const result = await manager.pauseSession(session.id);
+      const result = await manager.pauseSession(session.id, 'user');
       expect(result.paused).toBe(true);
 
       // Session should be removed from memory
@@ -7241,7 +7314,7 @@ describe('SessionManager', () => {
       const ptyIndex = ptyFactory.instances.length - 1;
       expect(ptyFactory.instances[ptyIndex].killed).toBe(false);
 
-      const result = await manager.pauseSession(session.id);
+      const result = await manager.pauseSession(session.id, 'user');
 
       expect(result.paused).toBe(true);
       // Session should be removed from memory
@@ -7265,7 +7338,7 @@ describe('SessionManager', () => {
       const savedDataBefore = JSON.parse(fs.readFileSync(`${TEST_CONFIG_DIR}/sessions.json`, 'utf-8'));
       expect(savedDataBefore[0].serverPid).toBeDefined();
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       // serverPid should be null after pausing
       const savedDataAfter = JSON.parse(fs.readFileSync(`${TEST_CONFIG_DIR}/sessions.json`, 'utf-8'));
@@ -7286,7 +7359,7 @@ describe('SessionManager', () => {
         agentId: 'claude-code',
       });
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       expect(onSessionPaused).toHaveBeenCalledTimes(1);
       expect(onSessionPaused).toHaveBeenCalledWith(
@@ -7324,7 +7397,7 @@ describe('SessionManager', () => {
         expect(w.pid).not.toBeNull();
       }
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       // After pausing, all worker entries should have pid: null
       const savedDataAfter = JSON.parse(fs.readFileSync(`${TEST_CONFIG_DIR}/sessions.json`, 'utf-8'));
@@ -7370,7 +7443,7 @@ describe('SessionManager', () => {
         worktreeId: 'feature-branch',
         agentId: 'claude-code',
       });
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       // Session is not in memory but exists in persistence
       expect(manager.getSession(session.id)).toBeUndefined();
@@ -7415,7 +7488,7 @@ describe('SessionManager', () => {
         worktreeId: 'feature-branch',
         agentId: 'claude-code',
       });
-      await managerWithQueue.pauseSession(session.id);
+      await managerWithQueue.pauseSession(session.id, 'user');
 
       // Create a new manager WITHOUT jobQueue, sharing the same database
       const module = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
@@ -7482,7 +7555,7 @@ describe('SessionManager', () => {
         executeHookCommand,
       });
 
-      const result = await manager.pauseSession(session.id);
+      const result = await manager.pauseSession(session.id, 'user');
 
       expect(result).toEqual({ paused: true, pauseCommandResult: { success: true, output: 'stopped\n' } });
       expect(executeHookCommand).toHaveBeenCalledTimes(1);
@@ -7520,7 +7593,7 @@ describe('SessionManager', () => {
         executeHookCommand,
       });
 
-      await manager.pauseSession(session.id, 'caller-session-1');
+      await manager.pauseSession(session.id, 'user', 'caller-session-1');
 
       expect(executeHookCommand).toHaveBeenCalledWith(
         'docker compose stop',
@@ -7541,7 +7614,7 @@ describe('SessionManager', () => {
         info: () => ({ ...baseInfo, resumeCommand: 'docker compose start' }),
         executeHookCommand,
       });
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       expect(executeHookCommand).not.toHaveBeenCalled();
 
       const resumed = await manager.resumeSession(session.id);
@@ -7568,7 +7641,7 @@ describe('SessionManager', () => {
         info: () => ({ ...baseInfo, resumeCommand: 'docker compose start' }),
         executeHookCommand,
       });
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       executeHookCommand.mockClear();
 
       await manager.resumeSession(session.id, 'caller-session-2');
@@ -7613,7 +7686,7 @@ describe('SessionManager', () => {
         executeHookCommand,
       });
 
-      const result = await manager.pauseSession(session.id);
+      const result = await manager.pauseSession(session.id, 'user');
 
       expect(result.paused).toBe(true);
       expect(result.pauseCommandResult).toEqual({
@@ -7639,7 +7712,7 @@ describe('SessionManager', () => {
         });
         known = false;
 
-        const result = await manager.pauseSession(session.id);
+        const result = await manager.pauseSession(session.id, 'user');
 
         expect(result).toEqual({ paused: true });
         expect(executeHookCommand).not.toHaveBeenCalled();
@@ -7655,7 +7728,7 @@ describe('SessionManager', () => {
         executeHookCommand,
       });
 
-      const result = await manager.pauseSession(session.id);
+      const result = await manager.pauseSession(session.id, 'user');
 
       expect(result).toEqual({ paused: true, pauseCommandResult: { success: false, error: 'runner down' } });
       expect(manager.getSession(session.id)).toBeUndefined();
@@ -7664,7 +7737,7 @@ describe('SessionManager', () => {
     it('runs nothing when no command runner is supplied', async () => {
       const { manager, session } = await setup({ info: () => ({ ...baseInfo, pauseCommand: 'x' }) });
 
-      expect(await manager.pauseSession(session.id)).toEqual({ paused: true });
+      expect(await manager.pauseSession(session.id, 'user')).toEqual({ paused: true });
     });
   });
 
@@ -7712,7 +7785,7 @@ describe('SessionManager', () => {
       const sessionId = session.id;
       const agentWorkerId = session.workers.find((w: Worker) => w.type === 'agent')!.id;
 
-      await manager.pauseSession(sessionId);
+      await manager.pauseSession(sessionId, 'user');
 
       // Verify session is not in memory
       expect(manager.getSession(sessionId)).toBeUndefined();
@@ -7759,7 +7832,7 @@ describe('SessionManager', () => {
       });
       const agentWorkerId = session.workers.find((w: Worker) => w.type === 'agent')!.id;
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       expect(manager.getSession(session.id)).toBeUndefined();
 
       await manager.resumeSession(session.id);
@@ -7780,7 +7853,7 @@ describe('SessionManager', () => {
         agentId: 'claude-code',
       });
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       // Verify serverPid is null after pausing
       const savedDataBefore = JSON.parse(fs.readFileSync(`${TEST_CONFIG_DIR}/sessions.json`, 'utf-8'));
@@ -7804,7 +7877,7 @@ describe('SessionManager', () => {
         agentId: 'claude-code',
       });
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       // Resume and verify PTY was spawned
       const resumed = await manager.resumeSession(session.id);
@@ -7831,7 +7904,7 @@ describe('SessionManager', () => {
         agentId: 'claude-code',
       });
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       await manager.resumeSession(session.id);
 
       expect(onSessionResumed).toHaveBeenCalledTimes(1);
@@ -7844,7 +7917,7 @@ describe('SessionManager', () => {
       );
     });
 
-    it('should return null if session path no longer exists', async () => {
+    it('should refuse to resume if session path no longer exists', async () => {
       // First create a session with normal pathExists
       const managerForCreate = await getSessionManager();
 
@@ -7856,7 +7929,7 @@ describe('SessionManager', () => {
         agentId: 'claude-code',
       });
 
-      await managerForCreate.pauseSession(session.id);
+      await managerForCreate.pauseSession(session.id, 'user');
 
       // Create new manager with pathExists that returns true during initialization
       // but false during resumeSession (simulating path deleted after init)
@@ -7882,8 +7955,7 @@ describe('SessionManager', () => {
       // Mark initialization as complete so subsequent pathExists calls return false
       initComplete = true;
 
-      const result = await managerWithMissingPath.resumeSession(session.id);
-      expect(result).toBeNull();
+      await expect(managerWithMissingPath.resumeSession(session.id)).rejects.toThrow(SessionFolderUnavailableError);
     });
 
     it('should restore paused state in DB if PTY activation fails', async () => {
@@ -7899,7 +7971,7 @@ describe('SessionManager', () => {
       });
       const sessionId = session.id;
 
-      await manager.pauseSession(sessionId);
+      await manager.pauseSession(sessionId, 'user');
 
       // Verify session is paused in persistence (serverPid is null)
       const savedDataBeforeResume = JSON.parse(fs.readFileSync(`${TEST_CONFIG_DIR}/sessions.json`, 'utf-8'));
@@ -7926,8 +7998,7 @@ describe('SessionManager', () => {
       });
 
       // Resume should fail because PTY activation throws
-      const result = await managerWithFailingPty.resumeSession(sessionId);
-      expect(result).toBeNull();
+      await expect(managerWithFailingPty.resumeSession(sessionId)).rejects.toMatchObject({ code: 'session_start_failed' });
 
       // Session should NOT be in memory
       expect(managerWithFailingPty.getSession(sessionId)).toBeUndefined();
@@ -7953,20 +8024,20 @@ describe('SessionManager', () => {
       });
       const sessionId = session.id;
 
-      await manager.pauseSession(sessionId);
+      await manager.pauseSession(sessionId, 'user');
 
       // PTY count before resume
       const ptyCountBefore = ptyFactory.instances.length;
 
       // Call resumeSession concurrently - both should not cause orphan PTYs
-      const [result1, result2] = await Promise.all([
+      const results = await Promise.allSettled([
         manager.resumeSession(sessionId),
         manager.resumeSession(sessionId),
       ]);
 
-      // One should succeed and the other should return null (blocked by guard)
-      const successCount = [result1, result2].filter((r) => r !== null).length;
-      expect(successCount).toBe(1);
+      // One should succeed and the other is rejected by the guard
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      expect(results.find((r) => r.status === 'rejected')).toMatchObject({ reason: { code: 'session_busy' } });
 
       // Session should be in memory exactly once
       expect(manager.getSession(sessionId)).toBeDefined();
@@ -7991,7 +8062,7 @@ describe('SessionManager', () => {
         agentId: 'claude-code',
       });
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       // Get paused sessions
       const pausedSessions = await manager.getAllPausedSessions();
@@ -8034,7 +8105,7 @@ describe('SessionManager', () => {
         parentWorkerId: 'parent-wkr-paused',
       });
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       // Get paused sessions and verify parent fields are preserved
       const pausedSessions = await manager.getAllPausedSessions();
@@ -8055,7 +8126,7 @@ describe('SessionManager', () => {
           worktreeId,
           agentId: 'claude-code',
         });
-        await manager.pauseSession(s.id);
+        await manager.pauseSession(s.id, 'user');
         ids.push(s.id);
       }
 
@@ -8105,7 +8176,7 @@ describe('SessionManager', () => {
           },
           { createdBy: `user-${worktreeId}` },
         );
-        await writer.pauseSession(s.id);
+        await writer.pauseSession(s.id, 'user');
         ids.push(s.id);
       }
 
@@ -8203,7 +8274,7 @@ describe('SessionManager', () => {
         { createdBy: 'user-shared-uuid' },
       );
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       // Not in the in-memory map any more -- getAllSessions() must miss it.
       const liveSessions: Session[] = manager.getAllSessions();
@@ -8514,7 +8585,7 @@ describe('SessionManager', () => {
         templateVars: { env: 'staging' },
       });
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       expect(manager.getSession(session.id)).toBeUndefined();
       const ptyCountBefore = ptyFactory.instances.length;
 
@@ -8560,7 +8631,7 @@ describe('SessionManager', () => {
         agentId: 'claude-code',
       });
       const sessionId = session.id;
-      const paused = await manager.pauseSession(sessionId);
+      const paused = await manager.pauseSession(sessionId, 'user');
       expect(paused.paused).toBe(true);
 
       // Simulate server restart
@@ -8609,7 +8680,7 @@ describe('SessionManager', () => {
     // independently resolves the same createdBy through the same shared
     // `this.userRepository`, but ONLY for sessions that reach
     // `autoResumeSessionIds`. A session persisted with `recoveryState:
-    // 'orphaned'` is preserved-but-never-auto-resumed by
+    // 'orphaned'` is kept-but-never-auto-resumed by
     // `initializeSessions()` (it `continue`s before touching
     // killOrphanWorkers or the auto-resume list at all -- see
     // session-initialization-service.ts's early recoveryState check), and
@@ -8621,13 +8692,10 @@ describe('SessionManager', () => {
     // isolates the assertion to precisely the SessionInitializationService
     // wiring this PR adds, with no auto-resume confound.
     //
-    // Issue #1197 Part B added a second, independent caller at the exact
-    // same call site: `sweepSessionProcesses` (the SESSION_ID marker sweep)
-    // also resolves `session.createdBy` via the same injected
-    // `resolveSpawnUsername`, immediately after `killOrphanWorkers` does.
-    // Both helpers resolve independently rather than sharing one resolved
-    // value, so this test now expects the SAME username resolved TWICE
-    // during restart-triggered orphan cleanup for this one session.
+    // An orphaned session gets no pid signal (`killOrphanWorkers` is not
+    // called), so the only resolver call for it is the one by
+    // `sweepSessionProcesses` (the SESSION_ID marker sweep), which must run as
+    // the resolved user.
     it('resolves session.createdBy via the injected userRepository during restart-triggered orphan cleanup', async () => {
       const findByIdCalls: string[] = [];
       const stubUserRepo: UserRepository = {
@@ -8657,15 +8725,19 @@ describe('SessionManager', () => {
         },
       };
 
-      // This test's purpose is exclusively to verify resolveSpawnUsername's
-      // call count/args, not the sweep's own behavior -- inject a no-op fake
-      // so it doesn't also spawn a real subprocess (`sweepOrphanProcesses`
+      // This test verifies resolveSpawnUsername's call count/args and the user
+      // the sweep is handed, not the sweep's own behavior -- inject a recording
+      // fake so it doesn't also spawn a real subprocess (`sweepOrphanProcesses`
       // always spawns one regardless of AUTH_MODE, unlike killOrphanWorkers's
       // cheap in-process non-elevated fallback).
-      const noopSweepOrphanProcessesImpl: typeof sweepOrphanProcesses = async () => ({
-        killedCount: 0,
-        raw: { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false },
-      });
+      const sweptAs: Array<string | null | undefined> = [];
+      const noopSweepOrphanProcessesImpl: typeof sweepOrphanProcesses = async (_sessionId, username) => {
+        sweptAs.push(username);
+        return {
+          killedCount: 0,
+          raw: { stdout: '', stderr: '', exitCode: 0, timedOut: false, cwdFailed: false },
+        };
+      };
 
       const module1 = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
       const manager = await module1.SessionManager.create({ sessionRepository: await createTestSessionRepository(),
@@ -8716,9 +8788,8 @@ describe('SessionManager', () => {
 
       // Simulate server restart with the SAME stub userRepository injected.
       // cleanupOrphanProcesses() calls resolveSpawnUsername(session.createdBy)
-      // TWICE for this session -- once via killOrphanWorkers, once via
-      // sweepSessionProcesses (Issue #1197 Part B) -- both of which must
-      // route through this repository.
+      // once for this session, via sweepSessionProcesses, which must route
+      // through this repository.
       mockProcess.markDead(process.pid);
       const module2 = await import(`../session-manager.js?v=${++importCounter}`) as typeof import('../session-manager.js');
       await module2.SessionManager.create({ sessionRepository: await createTestSessionRepository(),
@@ -8734,7 +8805,8 @@ describe('SessionManager', () => {
       });
 
       const callsDuringRestart = findByIdCalls.slice(callsBeforeRestart);
-      expect(callsDuringRestart).toEqual(['user-alice-uuid', 'user-alice-uuid']);
+      expect(callsDuringRestart).toEqual(['user-alice-uuid']);
+      expect(sweptAs).toEqual(['alice']);
     });
   });
 
@@ -8937,7 +9009,7 @@ describe('SessionManager', () => {
     it('survives pause and resume as a file-viewer worker, and resume spawns no extra process', async () => {
       const { manager, session, viewer } = await createSessionWithViewer('worktree');
 
-      expect((await manager.pauseSession(session.id)).paused).toBe(true);
+      expect((await manager.pauseSession(session.id, 'user')).paused).toBe(true);
       const ptyCountBeforeResume = ptyFactory.instances.length;
       const resumed = await manager.resumeSession(session.id);
 
@@ -8949,7 +9021,7 @@ describe('SessionManager', () => {
 
     it('a session paused before a server restart resumes on a fresh manager with the viewer restored from storage', async () => {
       const { manager, session, viewer } = await createSessionWithViewer('worktree');
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       const manager2 = await simulateServerRestart();
       const resumed = await manager2.resumeSession(session.id);
@@ -8992,7 +9064,6 @@ describe('SessionManager', () => {
     it('has no PTY and no output stream: restore is refused, history / epoch / offset read as absent', async () => {
       const { manager, session, viewer } = await createSessionWithViewer();
 
-      expect(await manager.getAvailableWorker(session.id, viewer.id)).toBeNull();
       const restore = await manager.restoreWorker(session.id, viewer.id);
       expect(restore.success).toBe(false);
       expect(await manager.getWorkerOutputHistory(session.id, viewer.id)).toBeNull();
@@ -9336,7 +9407,7 @@ describe('SessionManager', () => {
       expect(newestPty).toBeDefined();
       const commandWrite = newestPty!.writtenData.find((d: string) => d.endsWith('\r'));
       expect(commandWrite).toBeDefined();
-      expect(commandWrite).toBe("claude '-c'\r");
+      expect(commandWrite).toBe("claude '-c'; exit\r");
     });
 
     it('should restart the agent worker and report the terminal worker as skipped', async () => {
@@ -9776,7 +9847,7 @@ describe('SessionManager', () => {
       expect(manager.listPauseParticipants()).toEqual(['first', 'second']);
       const session = await createWorktreeSession(manager);
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       expect(calls).toEqual([`suspend:first:${session.id}`, `suspend:second:${session.id}`]);
 
       await manager.resumeSession(session.id);
@@ -9798,7 +9869,7 @@ describe('SessionManager', () => {
       const manager = await getSessionManager();
       const session = await createWorktreeSession(manager);
 
-      await expect(manager.pauseSession(session.id)).resolves.toEqual({ paused: true });
+      await expect(manager.pauseSession(session.id, 'user')).resolves.toEqual({ paused: true });
       await expect(manager.resumeSession(session.id)).resolves.not.toBeNull();
     });
   });

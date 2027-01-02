@@ -26,6 +26,7 @@ import type { PtyNotificationParams } from '../../lib/pty-notification.js';
 import type { SessionManager } from '../session-manager.js';
 import type { ConversionTrustHoldSeams } from '../conversion-trust-hold.js';
 import type { LiveConversation } from '../claude-live-session.js';
+import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
 const TEST_CONFIG_DIR = '/test/config';
 export const QUIET_MS = 40;
@@ -60,6 +61,7 @@ export const timerParams = (action: string): PtyNotificationParams => ({
 const ptyFactory = createMockPtyFactory(20000);
 /** How many terminals the current test has spawned. */
 export const spawnCount = () => ptyFactory.spawn.mock.calls.length;
+export const spawnedPtys = () => ptyFactory.instances;
 let importCounter = 0;
 let agentManager: AgentManager;
 
@@ -103,7 +105,9 @@ export const readLive = mock<NonNullable<ConversionTrustHoldSeams['readLive']>>(
 export const beforeClose: Array<() => Promise<unknown>> = [];
 
 /** Set up and tear down a manager for each test of the calling suite. */
-export function installConversionHoldHarness(): void {
+export function installConversionHoldHarness(
+  options: { defaultRecordReader?: boolean; onStartupQuestionWaiting?: (sessionId: string, workerId: string) => void } = {},
+): void {
   beforeEach(async () => {
     await closeDatabase();
     setupMemfs({ [`${TEST_CONFIG_DIR}/.keep`]: '', '/test/path/.keep': '' });
@@ -143,6 +147,8 @@ export function installConversionHoldHarness(): void {
 
     const module = await import(`../session-manager.js?v=trust-${++importCounter}`) as typeof import('../session-manager.js');
     h.manager = await module.SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
+      onStartupQuestionWaiting: options.onStartupQuestionWaiting,
       sessionRepository: new SqliteSessionRepository(getDatabase()),
       db: getDatabase(),
       deferredNotificationRepository: repository,
@@ -161,7 +167,13 @@ export function installConversionHoldHarness(): void {
       // As in production, a terminal that is ready is quiet enough to type into: the settle above stands for the
       // production one, which exceeds the gate's quiet time.
       notificationIdleGate: { quietMs: 0, answerQuietMs: 0 },
-      conversionTrustHold: { canLook, readConfigDir, readLive, quietMs: QUIET_MS, submitSettleMs: 200 },
+      conversionTrustHold: {
+        canLook,
+        readConfigDir,
+        readLive: options.defaultRecordReader ? undefined : readLive,
+        quietMs: QUIET_MS,
+        submitSettleMs: 200,
+      },
     });
   });
 
@@ -222,7 +234,7 @@ export const workerOfType = (session: { workers: Worker[] }, type: Worker['type'
 export async function resumed(options: { createdBy?: string; emit?: boolean; before?: (pty: MockPty) => void } = {}) {
   const session = await createSession({ createdBy: options.createdBy });
   const workerId = workerOfType(session, 'agent').id;
-  await h.manager.pauseSession(session.id);
+  await h.manager.pauseSession(session.id, 'user');
   await h.manager.deliverWorkerNotification(session.id, workerId, conversionParams(), { sourceId: '/messages/conversion.md' });
   await h.manager.resumeSession(session.id);
   const pty = ptyOf(session.id, workerId);

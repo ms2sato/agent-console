@@ -407,6 +407,7 @@ async function runLoopArm(root: string, entry: 'source' | 'bundle', rows: RowSet
       fetchPullRequestUrl: ctx.fetchPullRequestUrl,
       findOpenPullRequest: ctx.findOpenPullRequest,
       mcpTokenRegistry: ctx.mcpTokenRegistry,
+      isManagedSession: () => false,
     }),
   );
   const appServer = Bun.serve({ fetch: app.fetch, port: 0 });

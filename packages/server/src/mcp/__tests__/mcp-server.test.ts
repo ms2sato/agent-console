@@ -46,6 +46,7 @@ import { createWorktreeWithSession } from '../../services/worktree-creation-serv
 import { deleteWorktree, _getDeletionsInProgress } from '../../services/worktree-deletion-service.js';
 import type { SuggestSessionMetadataFn } from '../../services/session-metadata-suggester.js';
 import { AgentDirectory } from '../../services/agent-directory.js';
+import { createSessionMessagePort } from '../../services/bootstrap/session-ports.js';
 import type {
   AgentDirectoryEntry,
   EmbeddedAgentDefinition,
@@ -61,6 +62,7 @@ import type {
 import { spawnAsUser, type runAsUser, type SpawnAsUserFn, type SpawnAsUserOpts } from '../../services/privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from '../../__tests__/utils/fake-spawn-as-user.js';
 import { repositoryLookupFromSlug } from '../../__tests__/utils/repository-lookup-mock.js';
+import { TEST_NOTIFICATION_ENTER } from '../../__tests__/utils/notification-enter-test-timing.js';
 
 // Mock session-metadata-suggester to avoid spawning real agent processes.
 // Declaring the parameter type makes `mock.calls` typed correctly so the
@@ -215,6 +217,10 @@ function makeFakeEmbeddedAgentDelegateSpawn(): {
     },
   };
 }
+
+const QUEUED_NOTE = 'Stored. AgentConsole delivers it when the worker can take it; do not send it again.';
+const PAUSED_NOTE =
+  'Stored. The session is paused; it is delivered after someone resumes the session. Do not send it again.';
 
 // Test config directory
 const TEST_CONFIG_DIR = '/test/config';
@@ -442,6 +448,7 @@ const RUN_PROCESS_INLINE_WINDOW_MS = 1500;
 describe('MCP Server Tools', () => {
   let app: Hono;
   let sessionManager: SessionManager;
+  let sessionRepositoryForManager: JsonSessionRepository;
   let agentManager: AgentManager;
   let repositoryManager: RepositoryManager;
   let timerManager: TimerManager;
@@ -502,10 +509,11 @@ describe('MCP Server Tools', () => {
        * file or real elevation. Defaults to the real implementation.
        */
       resolveEmbeddedAgentSandboxConfigFn?: McpDependencies['resolveEmbeddedAgentSandboxConfigFn'];
+      isManagedSession?: McpDependencies['isManagedSession'];
     },
   ): Promise<void> {
     const agentDirectory = new AgentDirectory({ terminal: agentManager, embedded: testEmbeddedAgentManagerStub });
-    const mcpApp = createMcpApp({ sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService: new InterSessionMessageService(), suggestSessionMetadata: mockSuggestSessionMetadata, createWorktreeWithSession, deleteWorktree: authOpts?.deleteWorktree ?? deleteWorktree, userRepository, artifactRepository, bookmarkRepository, broadcastToApp: authOpts?.broadcastToApp ?? (() => {}), findOpenPullRequest: mockFindOpenPullRequest, fetchPullRequestUrl: mockFetchPullRequestUrl, mcpAuthMode: authOpts?.mcpAuthMode, mcpTokenRegistry: authOpts?.mcpTokenRegistry, resolveEmbeddedAgentSandboxConfigFn: authOpts?.resolveEmbeddedAgentSandboxConfigFn });
+    const mcpApp = createMcpApp({ sessionManager, repositoryManager, agentManager, agentDirectory, timerManager, conditionalWakeupManager, interactiveProcessManager, worktreeService, annotationService, interSessionMessageService: new InterSessionMessageService(), suggestSessionMetadata: mockSuggestSessionMetadata, createWorktreeWithSession, deleteWorktree: authOpts?.deleteWorktree ?? deleteWorktree, userRepository, artifactRepository, bookmarkRepository, broadcastToApp: authOpts?.broadcastToApp ?? (() => {}), findOpenPullRequest: mockFindOpenPullRequest, fetchPullRequestUrl: mockFetchPullRequestUrl, mcpAuthMode: authOpts?.mcpAuthMode, mcpTokenRegistry: authOpts?.mcpTokenRegistry, resolveEmbeddedAgentSandboxConfigFn: authOpts?.resolveEmbeddedAgentSandboxConfigFn, isManagedSession: authOpts?.isManagedSession ?? (() => false) });
     app = new Hono();
     app.route('', mcpApp);
 
@@ -529,6 +537,43 @@ describe('MCP Server Tools', () => {
     }
 
     mcpSessionId = await initializeMcp(app, initializeHeaders);
+  }
+
+  const MANAGED_REFUSAL =
+    "This session is declared in the server's bootstrap config and is kept running by the server. " +
+    'An agent cannot close, remove, pause or resume it. Ask a person to pause it (to stop it) or resume it in the UI; the server itself resumes one that it paused. To remove it for good, remove it from the config file, restart the server, then delete it in the UI.';
+
+  /** The SessionManager under test; `beforeEach` builds it, and a test may rebuild it with overrides. */
+  function createSessionManager(
+    overrides: Partial<Parameters<typeof SessionManager.create>[0]> = {},
+  ): Promise<SessionManager> {
+    return SessionManager.create({
+      notificationEnter: TEST_NOTIFICATION_ENTER,
+      deferredNotificationRepository: deferredRepository,
+      // Resolve the agent-worker output-quiet gate immediately so the resume
+      // digest does not wait on real output/settle timers.
+      readiness: { minOutputBytes: 0, settleMs: 0, capMs: 50 },
+      userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
+      pathExists: async () => true,
+      sessionRepository: sessionRepositoryForManager,
+      jobQueue: testJobQueue,
+      agentManager,
+      annotationService,
+      mcpTokenRegistry: new McpTokenRegistry(),
+      runAsUserImpl: fakeRunAsUserAlwaysSuccess,
+      spawnAsUserFn: fakeEmbeddedSpawn.fn,
+      repositoryLookup: repositoryLookupFromSlug(async (id: string) => repositoryManager?.getRepositorySlug(id)),
+      repositoryEnvLookup: {
+        getRepositoryInfo: (id: string) => {
+          const r = repositoryManager?.getRepository(id);
+          return r ? { name: r.name, path: r.path, envVars: r.envVars } : undefined;
+        },
+        getWorktreeIndexNumber: async () => 0,
+      },
+      embeddedAgentManager: testEmbeddedAgentManagerStub,
+      usernameLookup: { getUsername: (userId: string) => TEST_USERNAMES_BY_ID[userId] ?? null },
+      ...overrides,
+    });
   }
 
   beforeEach(async () => {
@@ -614,31 +659,8 @@ describe('MCP Server Tools', () => {
     deferredRepository = new InMemoryDeferredRepository();
 
     // Create SessionManager directly
-    sessionManager = await SessionManager.create({
-      deferredNotificationRepository: deferredRepository,
-      // Resolve the agent-worker output-quiet gate immediately so the resume
-      // digest does not wait on real output/settle timers.
-      readiness: { minOutputBytes: 0, settleMs: 1, capMs: 50 },
-      userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
-      pathExists: async () => true,
-      sessionRepository,
-      jobQueue: testJobQueue,
-      agentManager,
-      annotationService,
-      mcpTokenRegistry: new McpTokenRegistry(),
-      runAsUserImpl: fakeRunAsUserAlwaysSuccess,
-      spawnAsUserFn: fakeEmbeddedSpawn.fn,
-      repositoryLookup: repositoryLookupFromSlug(async (id: string) => repositoryManager?.getRepositorySlug(id)),
-      repositoryEnvLookup: {
-        getRepositoryInfo: (id: string) => {
-          const r = repositoryManager?.getRepository(id);
-          return r ? { name: r.name, path: r.path, envVars: r.envVars } : undefined;
-        },
-        getWorktreeIndexNumber: async () => 0,
-      },
-      embeddedAgentManager: testEmbeddedAgentManagerStub,
-      usernameLookup: { getUsername: (userId: string) => TEST_USERNAMES_BY_ID[userId] ?? null },
-    });
+    sessionRepositoryForManager = sessionRepository;
+    sessionManager = await createSessionManager();
 
     // Create RepositoryManager (initially empty). Tests that create worktree
     // sessions via sessionManager must call `registerRepoForTests('repo-1')`
@@ -1368,6 +1390,45 @@ describe('MCP Server Tools', () => {
   // ===========================================================================
 
   describe('list_sessions', () => {
+    it('returns managedByConfig for a declared session only, live or paused, here and in get_session_status', async () => {
+      const managed = new Set<string>();
+      const isManagedSession = (id: string) => managed.has(id);
+      sessionManager = await createSessionManager({ isManagedSession });
+      await registerTestRepo();
+      const create = async (worktreeId: string) => {
+        vol.mkdirSync(`/test/${worktreeId}`, { recursive: true });
+        const session = await sessionManager.createSession(
+          { type: 'worktree', locationPath: `/test/${worktreeId}`, repositoryId: 'repo-1', worktreeId, agentId: 'claude-code' },
+          { createdBy: 'test-user-id' },
+        );
+        return session.id;
+      };
+      const live = await create('managed-live');
+      const paused = await create('managed-paused');
+      const byHand = await create('by-hand-live');
+      const byHandPaused = await create('by-hand-paused');
+      managed.add(live).add(paused);
+      await sessionManager.pauseSession(paused, 'user');
+      await sessionManager.pauseSession(byHandPaused, 'user');
+
+      const list = parseToolResult(
+        await callTool(app, mcpSessionId, 'list_sessions', { includePaused: true }, nextId++),
+      ) as { sessions: Array<{ id: string; managedByConfig?: boolean }> };
+      const statuses = new Map<string, { managedByConfig?: boolean }>();
+      for (const sessionId of [live, paused, byHand, byHandPaused]) {
+        const response = await callTool(app, mcpSessionId, 'get_session_status', { sessionId }, nextId++);
+        statuses.set(sessionId, parseToolResult(response) as { managedByConfig?: boolean });
+      }
+
+      for (const [sessionId, expected] of [[live, true], [paused, true], [byHand, false], [byHandPaused, false]] as const) {
+        const item = list.sessions.find((s) => s.id === sessionId)!;
+        for (const answer of [item, statuses.get(sessionId)!]) {
+          expect('managedByConfig' in answer).toBe(expected);
+          expect(answer.managedByConfig).toBe(expected ? true : undefined);
+        }
+      }
+    });
+
     it('should return empty sessions array when no sessions exist', async () => {
       const response = await callTool(app, mcpSessionId, 'list_sessions', {}, nextId++);
       const data = parseToolResult(response) as { sessions: unknown[] };
@@ -1872,6 +1933,36 @@ describe('MCP Server Tools', () => {
       expect('mcpServers' in agentWorker!).toBe(false);
     });
 
+    it('reports activated per worker, false for an agent worker after an unexpected exit', async () => {
+      const session = await sessionManager.createSession({
+        type: 'quick',
+        locationPath: '/test/path',
+        agentId: 'claude-code',
+      });
+      type Listed = Array<{ type: string; activated?: boolean }>;
+      const read = async () => {
+        const status = await callTool(app, mcpSessionId, 'get_session_status', { sessionId: session.id }, nextId++);
+        const list = await callTool(app, mcpSessionId, 'list_sessions', {}, nextId++);
+        const agentOf = (workers: Listed) => workers.find((w) => w.type === 'agent')!;
+        const rest = sessionManager.getSession(session.id)!.workers;
+        return {
+          status: agentOf((parseToolResult(status) as { workers: Listed }).workers).activated,
+          list: agentOf((parseToolResult(list) as { sessions: Array<{ workers: Listed }> }).sessions[0].workers).activated,
+          rest: agentOf(rest as Listed).activated,
+          gitDiff: (parseToolResult(status) as { workers: Listed }).workers.filter((w) => w.type === 'git-diff'),
+        };
+      };
+
+      expect(await read()).toMatchObject({ status: true, list: true, rest: true });
+
+      ptyFactory.instances[0].simulateExit(1);
+
+      const after = await read();
+      expect(after).toMatchObject({ status: false, list: false, rest: false });
+      expect(after.gitDiff.length).toBeGreaterThan(0);
+      for (const worker of after.gitDiff) expect('activated' in worker).toBe(false);
+    });
+
     it('should report terminated worker when PTY has exited', async () => {
       const session = await sessionManager.createSession({
         type: 'quick',
@@ -2126,6 +2217,44 @@ describe('MCP Server Tools', () => {
     // with a short id, verified at the one shared `summary` template via
     // the PTY-delivered notification text.
     describe('notification summary sender label (Issue #1358)', () => {
+      it('the server\'s own session message labels the same sender as this tool does', async () => {
+        const session = await sessionManager.createSession({
+          type: 'quick',
+          locationPath: '/test/path',
+          agentId: 'claude-code',
+        });
+        const sender = await sessionManager.createSession({
+          type: 'quick',
+          locationPath: '/test/path',
+          agentId: 'claude-code',
+          title: `\x01 ${'long title '.repeat(30)}`,
+        });
+        const summaries: unknown[] = [];
+        const deliver = sessionManager.deliverWorkerNotification.bind(sessionManager);
+        const spy = spyOn(sessionManager, 'deliverWorkerNotification').mockImplementation((...args) => {
+          summaries.push((args[2].fields as { summary?: string }).summary);
+          return deliver(...args);
+        });
+
+        await callTool(app, mcpSessionId, 'send_session_message', {
+          toSessionId: session.id,
+          content: 'done',
+          fromSessionId: sender.id,
+        }, nextId++);
+        const send = createSessionMessagePort(sessionManager, new InterSessionMessageService());
+        await send({
+          from: sender,
+          toSessionId: session.id,
+          toWorkerId: session.workers.find((w) => w.type === 'agent')!.id,
+          content: 'done',
+        });
+        spy.mockRestore();
+
+        expect(summaries).toHaveLength(2);
+        expect(summaries[0]).toContain('long title');
+        expect(summaries[1]).toBe(summaries[0]);
+      });
+
       it('uses the title, not the branch, when a worktree sender has a title', async () => {
         await registerTestRepo();
         const session = await sessionManager.createSession({
@@ -2721,6 +2850,8 @@ describe('MCP Server Tools', () => {
 
       const data = parseToolResult(response) as { messageId: string; path: string };
       expect(userMessageWrite!.text).toContain(data.path);
+      // An embedded worker that is idle (here: asleep, activated by the delivery) takes the message.
+      expect(data).toEqual({ messageId: expect.any(String), path: expect.any(String), delivery: 'delivered' } as never);
 
       // Issue #1351: the PERSISTED event carries a `notification` marker
       // distinguishing this system-originated send from a real user/API
@@ -2742,7 +2873,7 @@ describe('MCP Server Tools', () => {
       await deactivatePromise;
     });
 
-    it('should queue (not reject) a message to an embedded-agent target that is mid-turn, delivered as the next turn once the loop reports idle (R3 mid-turn notification queue, Issue #1574)', async () => {
+    it('should queue (not reject) a message to an embedded-agent target that is mid-turn, delivered as the next turn once the loop reports idle (Issue #1574)', async () => {
       const session = await sessionManager.createSession(
         { type: 'quick', locationPath: '/test/path', agentId: 'claude-code' },
         // createdBy is required for embedded-agent activation to mint an MCP
@@ -2775,17 +2906,23 @@ describe('MCP Server Tools', () => {
         fromSessionId: senderSession.id,
       }, nextId++);
 
-      // R3: the tool call succeeds -- the notification is queued rather than
-      // rejected -- and no re-activation was attempted (already activated).
+      // The tool call succeeds: the busy worker refuses the stored notice, the
+      // sender is told it is queued, and no re-activation was attempted.
       expect(response.result?.isError).toBeUndefined();
       const data = parseToolResult(response) as { messageId: string; path: string };
-      expect(data.messageId).toBeDefined();
+      expect(data).toEqual({
+        messageId: expect.any(String),
+        path: expect.any(String),
+        delivery: 'queued',
+        note: expect.any(String),
+      } as never);
       expect(fakeEmbeddedSpawn.captured.length).toBe(1);
       // Not delivered yet -- still mid the first turn.
       expect(fakeEmbeddedSpawn.stdinWrites.length).toBe(stdinWritesBeforeSecondSend);
 
-      // Resolve the first turn -> idle -> queue flush delivers the queued
+      // Resolve the first turn -> idle -> the outbox delivers the stored
       // notification as the next turn.
+      fakeEmbeddedSpawn.pushLine({ v: 1, type: 'ready' });
       fakeEmbeddedSpawn.pushLine({ v: 1, type: 'state', state: 'idle' });
       await waitFor(() => fakeEmbeddedSpawn.stdinWrites.length > stdinWritesBeforeSecondSend);
 
@@ -2797,7 +2934,7 @@ describe('MCP Server Tools', () => {
       expect(userMessageWrites[1].text).toContain(`from=${senderSession.id}`);
       expect(userMessageWrites[1].text).toContain(data.path);
 
-      // Teardown: clear the queue-flushed turn so afterEach's deactivate
+      // Teardown: clear the delivered turn so afterEach's deactivate
       // isn't rejected.
       fakeEmbeddedSpawn.pushLine({ v: 1, type: 'state', state: 'idle' });
     });
@@ -2833,6 +2970,7 @@ describe('MCP Server Tools', () => {
 
       // The notice is recorded and retried by the outbox, so a refused activation is not a tool error.
       expect(response.result?.isError).toBeUndefined();
+      expect(parseToolResult(response)).toMatchObject({ delivery: 'queued', note: QUEUED_NOTE });
       expect(deferredRepository.rows).toHaveLength(1);
       expect(deferredRepository.rows[0]).toMatchObject({ workerId: embeddedWorker!.id, kind: 'internal-message' });
       expect(fakeEmbeddedSpawn.captured.length).toBe(0); // never reached the spawn step
@@ -2902,7 +3040,7 @@ describe('MCP Server Tools', () => {
         agentId: 'claude-code',
       });
       const worker = target.workers.find((w) => w.type === (kind === 'embedded' ? 'embedded-agent' : 'agent'))!;
-      await sessionManager.pauseSession(target.id);
+      await sessionManager.pauseSession(target.id, 'user');
       return { target, sender, worker };
     }
 
@@ -2919,6 +3057,7 @@ describe('MCP Server Tools', () => {
 
       expect(response.result?.isError).toBeUndefined();
       const data = parseToolResult(response) as { messageId: string; path: string };
+      expect(data).toEqual({ messageId: expect.any(String), path: expect.any(String), delivery: 'paused', note: PAUSED_NOTE } as never);
       expect(vol.readFileSync(data.path, 'utf-8')).toBe('hello while paused');
       expect(deferredRepository.rows).toHaveLength(1);
       expect(deferredRepository.rows[0]).toMatchObject({
@@ -2944,6 +3083,7 @@ describe('MCP Server Tools', () => {
       }, nextId++);
 
       expect(response.result?.isError).toBeUndefined();
+      expect(parseToolResult(response)).toMatchObject({ delivery: 'paused', note: PAUSED_NOTE });
       expect(deferredRepository.rows).toHaveLength(1);
       expect(deferredRepository.rows[0]).toMatchObject({
         workerId: worker.id,
@@ -2984,6 +3124,164 @@ describe('MCP Server Tools', () => {
       expect(written.match(/\[internal:paused-digest\]/g)).toHaveLength(1);
       expect(written).toContain('count=1');
       expect(written).toContain(`reply: send_session_message toSessionId=${sender.id}`);
+    });
+  });
+
+  describe('send_session_message: what the sender is told (delivery)', () => {
+    // No pending Enter or outbox timer may reach the next test.
+    afterEach(() => sessionManager.disposeNotificationOutbox());
+
+    async function rebuildSessionManager(overrides: Parameters<typeof createSessionManager>[0]) {
+      sessionManager = await createSessionManager(overrides);
+      await remountMcpApp();
+    }
+
+    async function createTarget(options: { embedded?: true } = {}) {
+      const ptyIndex = ptyFactory.instances.length;
+      const session = await sessionManager.createSession(
+        { type: 'quick', locationPath: '/test/path', agentId: 'claude-code' },
+        { createdBy: 'test-user-id' },
+      );
+      const worker = options.embedded
+        ? (await sessionManager.createWorker(session.id, {
+            type: 'embedded-agent',
+            embeddedAgentId: TEST_EMBEDDED_AGENT_DEF.id,
+          }))!
+        : session.workers.find((w) => w.type === 'agent')!;
+      const sender = await sessionManager.createSession({ type: 'quick', locationPath: '/test/sender-path', agentId: 'claude-code' });
+      return { session, worker, sender, pty: ptyFactory.instances[ptyIndex] };
+    }
+
+    function send(target: Awaited<ReturnType<typeof createTarget>>) {
+      return callTool(app, mcpSessionId, 'send_session_message', {
+        toSessionId: target.session.id,
+        toWorkerId: target.worker.id,
+        content: 'hello',
+        fromSessionId: target.sender.id,
+      }, nextId++);
+    }
+
+    const answer = (delivery: 'delivered' | 'queued', note?: string) =>
+      ({ messageId: expect.any(String), path: expect.any(String), delivery, ...(note ? { note } : {}) }) as never;
+
+    const notStored = (reason: string) =>
+      `The message was not delivered and is not stored for later (${reason}). ` +
+      'The target was not told about it; sending it again is safe.';
+
+    const typedInto = (pty: { writtenData: string[] }) => pty.writtenData.join('').split('[internal:message]').length - 1;
+
+    it('a quiet terminal agent: delivered, with the text typed', async () => {
+      const target = await createTarget();
+
+      const response = await send(target);
+
+      expect(response.result?.isError).toBeUndefined();
+      expect(parseToolResult(response)).toEqual(answer('delivered'));
+      expect(typedInto(target.pty)).toBe(1);
+    });
+
+    it('a second message while the first waits for its Enter: queued, not typed', async () => {
+      // The terminal prints nothing, so the first Enter cannot arrive during the test.
+      await rebuildSessionManager({ notificationEnter: { noEchoMs: 60_000 } });
+      const target = await createTarget();
+      await send(target);
+      expect(target.pty.writtenData).not.toContain('\r');
+
+      const response = await send(target);
+
+      expect(parseToolResult(response)).toEqual(answer('queued', QUEUED_NOTE));
+      expect(typedInto(target.pty)).toBe(1);
+      expect(target.pty.writtenData).not.toContain('\r');
+      // Ends the pending wait.
+      target.pty.simulateExit(0);
+    });
+
+    it('a busy terminal agent: queued, nothing typed', async () => {
+      const target = await createTarget();
+      target.pty.simulateData('working on it');
+
+      const response = await send(target);
+
+      expect(parseToolResult(response)).toEqual(answer('queued', QUEUED_NOTE));
+      expect(typedInto(target.pty)).toBe(0);
+    });
+
+    it('a terminal agent showing a question: queued, nothing typed', async () => {
+      const target = await createTarget();
+      target.pty.simulateData('\n❯ 1. Yes\n');
+      await waitFor(() => sessionManager.getWorkerActivityState(target.session.id, target.worker.id) === 'asking', 3000);
+
+      const response = await send(target);
+
+      expect(parseToolResult(response)).toEqual(answer('queued', QUEUED_NOTE));
+      expect(typedInto(target.pty)).toBe(0);
+    });
+
+    it('a terminal agent with no terminal: queued', async () => {
+      const target = await createTarget();
+      target.pty.simulateExit(0);
+      await waitFor(() => (sessionManager.getWorker(target.session.id, target.worker.id) as { pty: unknown }).pty === null);
+
+      const response = await send(target);
+
+      expect(parseToolResult(response)).toEqual(answer('queued', QUEUED_NOTE));
+    });
+
+    // The seam's own answer for a held worker is covered in session-manager-conversion-hold.test.ts.
+    it('a held worker: queued', async () => {
+      const target = await createTarget();
+      spyOn(sessionManager, 'deliverWorkerNotification').mockResolvedValue({ ok: true, deferred: 'held' });
+
+      const response = await send(target);
+
+      expect(parseToolResult(response)).toEqual(answer('queued', QUEUED_NOTE));
+    });
+
+    it('a session whose pause is in flight: paused', async () => {
+      await registerTestRepo();
+      vol.mkdirSync('/test/pausing-target', { recursive: true });
+      const ptyIndex = ptyFactory.instances.length;
+      const session = await sessionManager.createSession(
+        { type: 'worktree', locationPath: '/test/pausing-target', repositoryId: 'repo-1', worktreeId: 'pausing', agentId: 'claude-code' },
+        { createdBy: 'test-user-id' },
+      );
+      const sender = await sessionManager.createSession({ type: 'quick', locationPath: '/test/sender-path', agentId: 'claude-code' });
+      const pty = ptyFactory.instances[ptyIndex];
+      // The pause stays in flight until this terminal reports its exit.
+      pty.kill = () => {};
+      const pause = sessionManager.pauseSession(session.id, 'user');
+      expect(sessionManager.isPausing(session.id)).toBe(true);
+
+      const response = await send({ session, sender, pty, worker: session.workers.find((w) => w.type === 'agent')! });
+
+      expect(parseToolResult(response)).toMatchObject({ delivery: 'paused', note: PAUSED_NOTE });
+      expect(sessionManager.isPausing(session.id)).toBe(true);
+      pty.simulateExit(0);
+      await pause;
+    });
+
+    it.each(['terminal', 'embedded'] as const)('a %s target whose notice cannot be stored: an error', async (kind) => {
+      const target = await createTarget(kind === 'embedded' ? { embedded: true } : {});
+      spyOn(deferredRepository, 'insert').mockRejectedValue(new Error('disk full at /data/secret'));
+
+      const response = await send(target);
+
+      expect(response.result?.isError).toBe(true);
+      expect(parseToolResult(response)).toEqual({ error: notStored('deferral-failed') });
+    });
+
+    it('a terminal agent with no terminal and no outbox: an error, nothing stored', async () => {
+      // Without a notification store there is no outbox: nothing records the notice.
+      await rebuildSessionManager({ deferredNotificationRepository: undefined });
+      const target = await createTarget();
+      target.pty.simulateExit(0);
+      await waitFor(() => (sessionManager.getWorker(target.session.id, target.worker.id) as { pty: unknown }).pty === null);
+
+      const response = await send(target);
+
+      expect(response.result?.isError).toBe(true);
+      expect(parseToolResult(response)).toEqual({ error: notStored('pty-inactive') });
+      expect(deferredRepository.rows).toHaveLength(0);
     });
   });
 
@@ -5009,6 +5307,82 @@ describe('MCP Server Tools', () => {
       expect(sessionManager.getSession(session.id)).toBeUndefined();
     });
 
+    describe('a session declared in the bootstrap config', () => {
+      async function worktreeSession(): Promise<string> {
+        await registerTestRepo();
+        vol.mkdirSync('/test/managed-wt', { recursive: true });
+        const session = await sessionManager.createSession(
+          { type: 'worktree', locationPath: '/test/managed-wt', repositoryId: 'repo-1', worktreeId: 'managed', agentId: 'claude-code' },
+          { createdBy: 'test-user-id' },
+        );
+        return session.id;
+      }
+
+      for (const state of ['live', 'paused'] as const) {
+        it(`is refused when ${state}, with nothing killed, written or queued`, async () => {
+          const sessionId = await worktreeSession();
+          if (state === 'paused') await sessionManager.pauseSession(sessionId, 'user');
+          await remountMcpApp({ isManagedSession: (id) => id === sessionId });
+          const rowBefore = await sessionRepositoryForManager.findById(sessionId);
+          const jobsBefore = await testJobQueue.countJobs();
+          const killedBefore = ptyFactory.instances.map((pty) => pty.killed);
+          const deleteSpy = jest.spyOn(sessionManager, 'deleteSession');
+          const forceDeleteSpy = jest.spyOn(sessionManager, 'forceDeleteSession');
+          try {
+            const response = await callTool(app, mcpSessionId, 'close_session', { sessionId }, nextId++);
+
+            expect(response.result?.isError).toBe(true);
+            expect((parseToolResult(response) as { error: string }).error).toBe(MANAGED_REFUSAL);
+            expect(deleteSpy).not.toHaveBeenCalled();
+            expect(forceDeleteSpy).not.toHaveBeenCalled();
+            expect(await sessionRepositoryForManager.findById(sessionId)).toEqual(rowBefore);
+            expect(await testJobQueue.countJobs()).toBe(jobsBefore);
+            expect(ptyFactory.instances.map((pty) => pty.killed)).toEqual(killedBefore);
+          } finally {
+            deleteSpy.mockRestore();
+            forceDeleteSpy.mockRestore();
+          }
+        });
+      }
+
+      it('is refused to the session itself', async () => {
+        const sessionId = await worktreeSession();
+        const registry = new McpTokenRegistry();
+        const token = registry.mint({ sessionId, workerId: 'own-worker', userId: 'test-user-id' });
+        await remountMcpApp({ mcpAuthMode: 'enforce', mcpTokenRegistry: registry, isManagedSession: (id) => id === sessionId });
+
+        const response = await callTool(app, mcpSessionId, 'close_session', { sessionId }, nextId++, {
+          Authorization: `Bearer ${token}`,
+        });
+
+        expect((parseToolResult(response) as { error: string }).error).toBe(MANAGED_REFUSAL);
+        expect(sessionManager.getSession(sessionId)).toBeDefined();
+      });
+
+      it('leaves an unauthorized caller with the authorization error', async () => {
+        const sessionId = await worktreeSession();
+        const registry = new McpTokenRegistry();
+        const token = registry.mint({ sessionId: 'caller-session', workerId: 'caller-worker', userId: 'another-user' });
+        await remountMcpApp({ mcpAuthMode: 'enforce', mcpTokenRegistry: registry, isManagedSession: () => true });
+
+        const response = await callTool(app, mcpSessionId, 'close_session', { sessionId }, nextId++, {
+          Authorization: `Bearer ${token}`,
+        });
+
+        expect((parseToolResult(response) as { error: string }).error).toContain('MCP caller identity mismatch');
+      });
+
+      it('does not keep a session made by hand from being closed', async () => {
+        const sessionId = await worktreeSession();
+        await remountMcpApp({ isManagedSession: (id) => id === 'another-session' });
+
+        const response = await callTool(app, mcpSessionId, 'close_session', { sessionId }, nextId++);
+
+        expect(response.result?.isError).toBeUndefined();
+        expect(sessionManager.getSession(sessionId)).toBeUndefined();
+      });
+    });
+
     it('should return error for non-existent session', async () => {
       const response = await callTool(app, mcpSessionId, 'close_session', {
         sessionId: 'non-existent',
@@ -5038,7 +5412,7 @@ describe('MCP Server Tools', () => {
           },
           { createdBy: 'test-user-id' },
         );
-        await sessionManager.pauseSession(session.id);
+        await sessionManager.pauseSession(session.id, 'user');
         return { sessionId: session.id };
       }
 
@@ -5109,7 +5483,7 @@ describe('MCP Server Tools', () => {
           },
           { createdBy: 'test-user-id' },
         );
-        await sessionManager.pauseSession(mainSession.id);
+        await sessionManager.pauseSession(mainSession.id, 'user');
 
         const response = await callTool(app, mcpSessionId, 'close_session', {
           sessionId: mainSession.id,
@@ -5196,6 +5570,78 @@ describe('MCP Server Tools', () => {
       // repositoryManager for slug/name/path.
       await remountMcpApp();
     }
+
+    describe('a session declared in the bootstrap config', () => {
+      async function sessionAtWorktree(worktreeId: string): Promise<string> {
+        const session = await sessionManager.createSession(
+          { type: 'worktree', locationPath: WT_WORKTREE_PATH, repositoryId: 'test-repo', worktreeId, agentId: 'claude-code' },
+          { createdBy: 'test-user-id' },
+        );
+        return session.id;
+      }
+
+      async function expectRefused(target: string, all: string[]): Promise<void> {
+        mockGit.removeWorktree.mockImplementation(async () => {});
+        const rowsBefore = await Promise.all(all.map((id) => sessionRepositoryForManager.findById(id)));
+        const jobsBefore = await testJobQueue.countJobs();
+        const killedBefore = ptyFactory.instances.map((pty) => pty.killed);
+
+        const response = await callTool(app, mcpSessionId, 'remove_worktree', { sessionId: target, force: true }, nextId++);
+
+        expect(response.result?.isError).toBe(true);
+        expect((parseToolResult(response) as { error: string }).error).toBe(MANAGED_REFUSAL);
+        expect(mockGit.removeWorktree).not.toHaveBeenCalled();
+        expect(await Promise.all(all.map((id) => sessionRepositoryForManager.findById(id)))).toEqual(rowsBefore);
+        expect(await testJobQueue.countJobs()).toBe(jobsBefore);
+        expect(ptyFactory.instances.map((pty) => pty.killed)).toEqual(killedBefore);
+      }
+
+      it('is refused, with nothing killed, written or queued', async () => {
+        await setupForDeletion();
+        const sessionId = await sessionAtWorktree('feature-branch');
+        await remountMcpApp({ isManagedSession: (id) => id === sessionId });
+
+        await expectRefused(sessionId, [sessionId]);
+      });
+
+      for (const state of ['live', 'paused'] as const) {
+        it(`is refused when it is ${state} at the worktree path and is not the target`, async () => {
+          await setupForDeletion();
+          const target = await sessionAtWorktree('feature-branch');
+          const other = await sessionAtWorktree('feature-branch-2');
+          if (state === 'paused') await sessionManager.pauseSession(other, 'user');
+          await remountMcpApp({ isManagedSession: (id) => id === other });
+
+          await expectRefused(target, [target, other]);
+        });
+      }
+
+      it('leaves an unauthorized caller with the authorization error', async () => {
+        await setupForDeletion();
+        const sessionId = await sessionAtWorktree('feature-branch');
+        const registry = new McpTokenRegistry();
+        const token = registry.mint({ sessionId: 'caller-session', workerId: 'caller-worker', userId: 'another-user' });
+        await remountMcpApp({ mcpAuthMode: 'enforce', mcpTokenRegistry: registry, isManagedSession: () => true });
+
+        const response = await callTool(app, mcpSessionId, 'remove_worktree', { sessionId }, nextId++, {
+          Authorization: `Bearer ${token}`,
+        });
+
+        expect((parseToolResult(response) as { error: string }).error).toContain('MCP caller identity mismatch');
+      });
+
+      it('does not keep the worktree of a session made by hand from being removed', async () => {
+        await setupForDeletion();
+        const sessionId = await sessionAtWorktree('feature-branch');
+        await remountMcpApp({ isManagedSession: (id) => id === 'another-session' });
+        mockGit.removeWorktree.mockImplementation(async () => {});
+
+        const response = await callTool(app, mcpSessionId, 'remove_worktree', { sessionId }, nextId++);
+
+        expect(response.result?.isError).toBeUndefined();
+        expect(sessionManager.getSession(sessionId)).toBeUndefined();
+      });
+    });
 
     it('should return error for non-existent session', async () => {
       const response = await callTool(app, mcpSessionId, 'remove_worktree', {
@@ -5678,7 +6124,7 @@ describe('MCP Server Tools', () => {
           },
           { createdBy: 'test-user-id' },
         );
-        await sessionManager.pauseSession(session.id);
+        await sessionManager.pauseSession(session.id, 'user');
         return { sessionId: session.id };
       }
 
@@ -5743,7 +6189,7 @@ describe('MCP Server Tools', () => {
           },
           { createdBy: 'test-user-id' },
         );
-        await sessionManager.pauseSession(mainSession.id);
+        await sessionManager.pauseSession(mainSession.id, 'user');
 
         const response = await callTool(app, mcpSessionId, 'remove_worktree', {
           sessionId: mainSession.id,
@@ -5789,7 +6235,7 @@ describe('MCP Server Tools', () => {
           },
           { createdBy: 'test-user-id' },
         );
-        await sessionManager.pauseSession(pausedSession.id);
+        await sessionManager.pauseSession(pausedSession.id, 'user');
 
         mockGit.removeWorktree.mockImplementation(async () => {});
 
@@ -6556,6 +7002,77 @@ describe('MCP Server Tools', () => {
         } finally {
           storage.mockRestore();
         }
+      });
+
+      async function intervalTimer() {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const created = parseToolResult(await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, intervalSeconds: 60, action: 'x',
+        }, nextId++)) as { timerId: string };
+        const tick = {
+          id: 'late-tick', sessionId, workerId, kind: 'internal-timer' as const, paramsJson: '{}',
+          sourceId: `timer:${created.timerId}`, replyToSessionId: null, createdAt: new Date().toISOString(),
+        };
+        return { sessionId, workerId, timerId: created.timerId, tick };
+      }
+
+      // Without the second discard this fails, and so does 'reports deleted when the second discard
+      // fails, with one warning'.
+      it('removes a tick that was recorded between the discard and the removal of the timer', async () => {
+        const { timerId, tick } = await intervalTimer();
+        let release!: () => void;
+        const inserted = new Promise<void>((resolve) => { release = resolve; }).then(() => deferredRepository.insert(tick));
+        const read = spyOn(deferredRepository, 'listBySession').mockImplementationOnce(async (id) => {
+          // What the first discard sees was read before the insert commits.
+          const seen = deferredRepository.rows.filter((r) => r.sessionId === id);
+          release();
+          await inserted;
+          return seen;
+        });
+        try {
+          const response = await callTool(app, mcpSessionId, 'delete_timer', { timerId }, nextId++);
+
+          expect(parseToolResult(response)).toEqual({ deleted: true });
+          expect(deferredRepository.rows).toEqual([]);
+        } finally {
+          read.mockRestore();
+        }
+      });
+
+      it('reports deleted when the second discard fails, with one warning', async () => {
+        const { sessionId, timerId } = await intervalTimer();
+        const read = spyOn(deferredRepository, 'listBySession')
+          .mockImplementationOnce(async () => deferredRepository.rows.filter((r) => r.sessionId === sessionId))
+          .mockImplementationOnce(async () => { throw new Error('database is locked'); });
+        const warn = spyOn(rootLogger, 'warn');
+        warn.mockClear();
+        try {
+          const response = await callTool(app, mcpSessionId, 'delete_timer', { timerId }, nextId++);
+
+          expect(response.result?.isError).toBeUndefined();
+          expect(parseToolResult(response)).toEqual({ deleted: true });
+          expect(warn.mock.calls.filter((c) => String(c[1]) === 'Could not discard a waiting tick of the deleted timer')).toHaveLength(1);
+          expect(timerManager.getTimer(timerId)).toBeUndefined();
+        } finally {
+          warn.mockRestore();
+          read.mockRestore();
+        }
+      });
+
+      it('discards nothing for a one-shot', async () => {
+        const { sessionId, workerId } = await createSessionWithWorker();
+        const created = parseToolResult(await callTool(app, mcpSessionId, 'create_timer', {
+          sessionId, workerId, fireAt: new Date(Date.now() + 3_600_000).toISOString(), action: 'x',
+        }, nextId++)) as { timerId: string };
+        await deferredRepository.insert({
+          id: 'fired', sessionId, workerId, kind: 'internal-timer', paramsJson: '{}', sourceId: `timer:${created.timerId}`,
+          replyToSessionId: null, createdAt: new Date().toISOString(),
+        });
+
+        const response = await callTool(app, mcpSessionId, 'delete_timer', { timerId: created.timerId }, nextId++);
+
+        expect(parseToolResult(response)).toEqual({ deleted: true });
+        expect(deferredRepository.rows.map((r) => r.id)).toEqual(['fired']);
       });
 
       it('should return error for non-existent timer', async () => {
@@ -8721,6 +9238,7 @@ describe('MCP Server Tools', () => {
       });
       const agentDirectory = new AgentDirectory({ terminal: agentManager, embedded: testEmbeddedAgentManagerStub });
       const mcpApp = createMcpApp({
+        isManagedSession: () => false,
         sessionManager,
         repositoryManager,
         agentManager,

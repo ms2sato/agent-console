@@ -24,4 +24,22 @@ describe('ConversionResultNotice', () => {
     expect(screen.getByText('copy failed')).toBeTruthy();
     expect(screen.getByText('The session is paused. Resume it by hand from the dashboard.')).toBeTruthy();
   });
+
+  const busy = 'Session s is busy with another request: the session is being resumed';
+  const heading = 'This request could not run because of another request.';
+  const retry = `Check the session and try again. (${busy})`;
+
+  it.each([
+    ['absent', undefined, `Nothing was changed by this request. ${retry}`],
+    ['true', true, retry],
+    ['false', false, `${retry}The session is paused. Resume it by hand from the dashboard.`],
+  ])('a conflict with the running flag %s shows the heading above the server text', (_label, runningAsPreviousOwner, below) => {
+    render(
+      <ConversionResultNotice
+        result={{ kind: 'conflict', code: 'session_conversion_conflict', message: busy, runningAsPreviousOwner }}
+        account="team"
+      />,
+    );
+    expect(screen.getByRole('status').textContent).toBe(`${heading}${below}`);
+  });
 });

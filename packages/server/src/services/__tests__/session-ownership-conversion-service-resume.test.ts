@@ -183,7 +183,7 @@ describe('SessionOwnershipConversionService: rendered agent commands', () => {
       workerManager: workers,
       deactivateEmbeddedAgentWorker: async () => {},
       activateEmbeddedAgentWorker: async () => {},
-      pathExists: async () => true,
+      checkFolder: async () => ({ outcome: 'ok' }),
       getRepositoryEnvVars: async () => ({}),
       getPathResolverForSession: () => new SessionDataPathResolver(`${CONFIG_DIR}/_quick`, CONFIG_DIR),
       toPublicSession: (s) => converter.toPublicSession(s),

@@ -180,7 +180,7 @@ describe('SessionManager: saves that race with a pause', () => {
       return saving;
     };
 
-    expect((await manager.pauseSession(session.id)).paused).toBe(true);
+    expect((await manager.pauseSession(session.id, 'user')).paused).toBe(true);
     const renameOutcome = await renaming;
 
     const row = await sessionRow(session.id);
@@ -188,7 +188,9 @@ describe('SessionManager: saves that race with a pause', () => {
     expect(row.paused_at).not.toBeNull();
     expect((await workerRows(session.id)).find((w) => w.id === worker.id)?.name).toBe(worker.name);
     expect(renameOutcome).toBeInstanceOf(SessionPausingError);
-    expect(onSessionUpdated).not.toHaveBeenCalled();
+    // The pause's managed stops broadcast; none of them carries the refused name.
+    const names = onSessionUpdated.mock.calls.flatMap(([updated]) => updated.workers.map((w) => w.name));
+    expect(names).not.toContain('renamed');
   });
 
   // Failed on unmodified main (9c309d2b): the removal reported success and its
@@ -222,7 +224,7 @@ describe('SessionManager: saves that race with a pause', () => {
 
     const removal = manager.deleteWorker(session.id, terminal.id);
     await inTransaction;
-    expect((await manager.pauseSession(session.id)).paused).toBe(true);
+    expect((await manager.pauseSession(session.id, 'user')).paused).toBe(true);
 
     expect(await removal).toBe(true);
     const cleanupJobs = await getDatabase().selectFrom('jobs').selectAll().execute();
@@ -243,7 +245,7 @@ describe('SessionManager: saves that race with a pause', () => {
       manager.setEmbeddedAgentParameters(session.id, worker.id, { model: 'other-model' }),
     );
 
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
 
     expect(await outcome()).toBeInstanceOf(SessionPausingError);
     await expectPausedRow(session.id);
@@ -261,7 +263,7 @@ describe('SessionManager: saves that race with a pause', () => {
       manager.setTerminalAgentParameters(session.id, worker.id, { model: 'other-model' }),
     );
 
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
 
     expect(await outcome()).toBeInstanceOf(SessionPausingError);
     await expectPausedRow(session.id);
@@ -309,7 +311,7 @@ describe('SessionManager: saves that race with a pause', () => {
       killsByDelete = witness.kills() - before;
     };
 
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
 
     expect(outcome).toBeInstanceOf(SessionPausingError);
     expect(killsByDelete).toBe(0);
@@ -335,7 +337,7 @@ describe('SessionManager: saves that race with a pause', () => {
     const outcome = manager.deleteWorker(session.id, terminal.id).catch((error: unknown) => error);
     await entered.opened;
 
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
     released.open();
 
     expect(await outcome).toBeInstanceOf(SessionPausingError);
@@ -371,7 +373,7 @@ describe('SessionManager: saves that race with a pause', () => {
   it('refuses a save of an object captured before the pause, issued after the pause returned', async () => {
     const { manager, session, outcome, release } = await capturedWriter();
 
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
     release();
 
     expect(await outcome).toBeInstanceOf(SessionPausingError);
@@ -383,7 +385,7 @@ describe('SessionManager: saves that race with a pause', () => {
   it('refuses the same save after a resume, leaving the resumed row alone', async () => {
     const { manager, session, worker, outcome, release } = await capturedWriter();
 
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
     await manager.resumeSession(session.id);
     await manager.renameWorker(session.id, worker.id, 'after-resume');
     release();
@@ -405,7 +407,7 @@ describe('SessionManager: saves that race with a pause', () => {
     const worker = workerOfType(session, 'agent');
     rename = () => manager.renameWorker(session.id, worker.id, 'renamed');
 
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
 
     await expectPausedRow(session.id);
     expect((await workerRow(session.id, worker.id)).name).toBe('renamed');
@@ -426,7 +428,7 @@ describe('SessionManager: saves that race with a pause', () => {
 
     const renaming = manager.renameWorker(session.id, worker.id, 'renamed');
     await held.held;
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
     await renaming;
 
     await expectPausedRow(session.id);
@@ -458,7 +460,7 @@ describe('SessionManager: saves that race with a pause', () => {
       }, 0);
     };
 
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
     await firstRename;
     await secondRename;
 
@@ -492,7 +494,7 @@ describe('SessionManager: saves that race with a pause', () => {
         for (let i = 0; i < offset; i++) await null;
       };
 
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
       await Promise.all([holder, renaming]);
 
       if ((await sessionRow(session.id)).server_pid !== null) lost.push(offset);
@@ -512,7 +514,7 @@ describe('SessionManager: saves that race with a pause', () => {
       return save(persisted, executor);
     };
 
-    await expect(manager.pauseSession(session.id)).rejects.toThrow('disk full');
+    await expect(manager.pauseSession(session.id, 'user')).rejects.toThrow('disk full');
     await manager.renameWorker(session.id, worker.id, 'renamed');
 
     expect((await workerRow(session.id, worker.id)).name).toBe('renamed');
@@ -524,7 +526,7 @@ describe('SessionManager: saves that race with a pause', () => {
   it('keeps a paused row paused across a title edit', async () => {
     const manager = await createManager();
     const session = await createSession(manager);
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
 
     await manager.updateSessionMetadata(session.id, { title: 'new title' });
 
@@ -535,7 +537,7 @@ describe('SessionManager: saves that race with a pause', () => {
   it('keeps a paused row paused across a branch sync', async () => {
     const manager = await createManager();
     const session = await createSession(manager);
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
 
     await manager.syncBranchFromGit(session.id, 'other-branch');
 
@@ -548,7 +550,7 @@ describe('SessionManager: saves that race with a pause', () => {
   it('holds no in-flight entry for a session after its pause or its deletion', async () => {
     const manager = await createManager();
     const paused = await createSession(manager);
-    await manager.pauseSession(paused.id);
+    await manager.pauseSession(paused.id, 'user');
     expect(manager.hasSessionSaveEntry(paused.id)).toBe(false);
 
     const deleted = await createSession(manager);

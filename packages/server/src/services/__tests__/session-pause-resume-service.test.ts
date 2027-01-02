@@ -1,15 +1,21 @@
 import { describe, it, expect, beforeEach, mock, spyOn } from 'bun:test';
 import { SessionPauseResumeService, type SessionPauseResumeDeps } from '../session-pause-resume-service.js';
 import { SessionSaveGate } from '../session-save-gate.js';
+import { ActivationSupersededError } from '../worker-manager.js';
 import type { InternalSession } from '../internal-types.js';
 import type { InternalWorker, InternalAgentWorker, InternalTerminalWorker } from '../worker-types.js';
 import type { PersistedSession } from '../../repositories/persisted-types.js';
+import type { SessionRepository, SessionUpdateFields } from '../../repositories/session-repository.js';
+import { SqliteSessionRepository } from '../../repositories/sqlite-session-repository.js';
+import { initializeDatabase } from '../../database/connection.js';
 import type { Session, AgentWorker, EmbeddedAgentWorker } from '@agent-console/shared';
 import type { NotificationManager } from '../notifications/notification-manager.js';
 import type { MessageService } from '../message-service.js';
 import { SessionDataPathResolver } from '../../lib/session-data-path-resolver.js';
 import { FRESH_START_SDK_SESSION_ID } from '../startup-intent.js';
-import { SessionOrphanedError, SessionPausingError } from '../../lib/errors.js';
+import { SessionFolderUnavailableError, SessionOrphanedError, SessionPausingError, ServerStoppingError } from '../../lib/errors.js';
+import { TemplateExpansionError } from '../../lib/template.js';
+import type { FolderCheck } from '../../lib/folder-check.js';
 import { rootLogger } from '../../lib/logger.js';
 import {
   buildInternalAgentWorker,
@@ -117,18 +123,20 @@ function createMockDeps(overrides?: Partial<SessionPauseResumeDeps>): SessionPau
       delete: mock(async () => {}),
       findPaused: mock(async () => []),
       findAllSessionRefs: mock(async () => []),
+      restorePause: mock(async () => true),
+      setPauseOrigin: mock(async () => true),
       findSessionRefsByRepositoryId: mock(async () => []),
     },
     workerManager: {
       killWorker: mock(async () => {}),
       restoreWorkersFromPersistence: mock((_workers: unknown[]) => new Map()),
-      activateAgentWorkerPty: mock(async () => {}),
-      activateTerminalWorkerPty: mock(async () => {}),
+      activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+      activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
     } satisfies SessionPauseResumeDeps['workerManager'],
     saveGate: new SessionSaveGate(),
     deactivateEmbeddedAgentWorker: mock(async () => {}),
     activateEmbeddedAgentWorker: mock(async () => {}),
-    pathExists: mock(async () => true),
+    checkFolder: mock(async (): Promise<FolderCheck> => ({ outcome: 'ok' })),
     getRepositoryEnvVars: mock(async () => ({})),
     getPathResolverForSession: mock((_session: InternalSession) => new SessionDataPathResolver('/dummy', '/')),
     toPublicSession: mock((session: InternalSession): Session => {
@@ -197,7 +205,7 @@ describe('SessionPauseResumeService', () => {
       const deps = createMockDeps();
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('non-existent');
+      const result = await service.pauseSession('non-existent', 'user');
 
       expect(result).toEqual({ paused: false });
     });
@@ -209,7 +217,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('session-2');
+      const result = await service.pauseSession('session-2', 'user');
 
       expect(result).toEqual({ paused: false });
       expect(deps.runSessionHookCommand).not.toHaveBeenCalled();
@@ -236,7 +244,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('session-1');
+      const result = await service.pauseSession('session-1', 'user');
 
       expect(result).toEqual({ paused: true });
       // WebSocket notification before killing
@@ -278,7 +286,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      expect((await service.pauseSession('session-1')).paused).toBe(true);
+      expect((await service.pauseSession('session-1', 'user')).paused).toBe(true);
 
       expect(stopWorkerWatching).toHaveBeenCalledTimes(1);
       expect(stopWorkerWatching).toHaveBeenCalledWith('session-1', 'w-fv');
@@ -305,7 +313,7 @@ describe('SessionPauseResumeService', () => {
         }),
       });
 
-      await new SessionPauseResumeService(deps).pauseSession('session-1');
+      await new SessionPauseResumeService(deps).pauseSession('session-1', 'user');
 
       expect(stopWorkerWatching.mock.calls).toEqual([
         ['session-1', 'w2'],
@@ -326,7 +334,7 @@ describe('SessionPauseResumeService', () => {
         }),
       });
 
-      await new SessionPauseResumeService(deps).pauseSession('session-1');
+      await new SessionPauseResumeService(deps).pauseSession('session-1', 'user');
 
       expect(stopWorkerWatching).not.toHaveBeenCalled();
     });
@@ -341,7 +349,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      await service.pauseSession('session-1');
+      await service.pauseSession('session-1', 'user');
 
       expect(deps.workerManager.killWorker).toHaveBeenCalledTimes(2);
     });
@@ -357,7 +365,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      await service.pauseSession('session-1');
+      await service.pauseSession('session-1', 'user');
 
       // Without this branch the subprocess leaks (killWorker no-ops on it).
       expect(deactivateEmbeddedAgentWorker).toHaveBeenCalledWith('session-1', 'w-emb');
@@ -382,13 +390,13 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => { calls.push('killWorker'); }),
           restoreWorkersFromPersistence: mock(() => new Map()),
-          activateAgentWorkerPty: mock(async () => {}),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
 
-      await service.pauseSession('session-1');
+      await service.pauseSession('session-1', 'user');
 
       expect(calls.slice(0, 2)).toEqual(['suspend:timer:session-1', 'suspend:conditional-wakeup:session-1']);
       const lastSuspend = calls.indexOf('suspend:conditional-wakeup:session-1');
@@ -403,7 +411,7 @@ describe('SessionPauseResumeService', () => {
       const deps = createMockDeps({ getSession: () => session, getPauseParticipants: recordingParticipants(calls) });
       const service = new SessionPauseResumeService(deps);
 
-      await service.pauseSession('session-1');
+      await service.pauseSession('session-1', 'user');
 
       expect(calls.filter((c) => c.startsWith('resume:'))).toEqual([]);
     });
@@ -417,7 +425,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      await expect(service.pauseSession('session-1')).resolves.toEqual({ paused: true });
+      await expect(service.pauseSession('session-1', 'user')).resolves.toEqual({ paused: true });
 
       expect(calls).toEqual(['suspend:timer:session-1', 'suspend:conditional-wakeup:session-1']);
       expect(deps.workerManager.killWorker).toHaveBeenCalled();
@@ -437,7 +445,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      await expect(service.pauseSession('session-1')).rejects.toThrow('DB write failed');
+      await expect(service.pauseSession('session-1', 'user')).rejects.toThrow('DB write failed');
 
       expect(calls).toEqual([
         'suspend:timer:session-1',
@@ -462,7 +470,7 @@ describe('SessionPauseResumeService', () => {
         },
       });
 
-      await expect(new SessionPauseResumeService(deps).pauseSession('session-1')).rejects.toThrow('DB write failed');
+      await expect(new SessionPauseResumeService(deps).pauseSession('session-1', 'user')).rejects.toThrow('DB write failed');
 
       const save = mock(async () => {});
       await saveGate.track(session, save);
@@ -476,7 +484,7 @@ describe('SessionPauseResumeService', () => {
       const saveGate = new SessionSaveGate();
       const deps = createMockDeps({ getSession: () => session, saveGate });
 
-      expect(await new SessionPauseResumeService(deps).pauseSession('session-1')).toEqual({ paused: true });
+      expect(await new SessionPauseResumeService(deps).pauseSession('session-1', 'user')).toEqual({ paused: true });
 
       await expect(saveGate.track(session, async () => {})).rejects.toBeInstanceOf(SessionPausingError);
     });
@@ -494,7 +502,7 @@ describe('SessionPauseResumeService', () => {
         },
       });
 
-      await expect(new SessionPauseResumeService(deps).pauseSession('session-1')).rejects.toThrow('DB write failed');
+      await expect(new SessionPauseResumeService(deps).pauseSession('session-1', 'user')).rejects.toThrow('DB write failed');
 
       expect(calls.slice(-2)).toEqual(['resume:timer:session-1', 'resume:conditional-wakeup:session-1']);
     });
@@ -513,7 +521,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      await expect(service.pauseSession('session-1')).rejects.toThrow('callback failed');
+      await expect(service.pauseSession('session-1', 'user')).rejects.toThrow('callback failed');
 
       expect(calls.filter((c) => c.startsWith('resume:'))).toEqual([]);
     });
@@ -522,9 +530,9 @@ describe('SessionPauseResumeService', () => {
       const quick = buildInternalQuickSession();
       const calls: string[] = [];
       const quickDeps = createMockDeps({ getSession: () => quick, getPauseParticipants: recordingParticipants(calls) });
-      await new SessionPauseResumeService(quickDeps).pauseSession('session-2');
+      await new SessionPauseResumeService(quickDeps).pauseSession('session-2', 'user');
       const missingDeps = createMockDeps({ getPauseParticipants: recordingParticipants(calls) });
-      await new SessionPauseResumeService(missingDeps).pauseSession('nope');
+      await new SessionPauseResumeService(missingDeps).pauseSession('nope', 'user');
 
       expect(calls).toEqual([]);
     });
@@ -553,13 +561,175 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => new Map([['w1', agentWorker]])),
-          activateAgentWorkerPty: mock(async () => {}),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+            worker.pty = {} as InternalAgentWorker['pty'];
+            return { spawned: true, startedNewConversation: false, initialPromptAttached: false };
+          }),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
         toPublicSession: mock(() => buildWorktreeSession({ id: 'session-1' })),
         ...overrides,
       });
     }
+
+    describe('what a resume that did not happen answers', () => {
+      const START_FAILED = {
+        name: 'SessionStartFailedError',
+        statusCode: 500,
+        code: 'session_start_failed',
+        message: 'The session could not be started. See the server log.',
+      };
+      const BUSY = {
+        name: 'SessionBusyError',
+        statusCode: 409,
+        code: 'session_busy',
+        message: 'Another operation on this session is in progress. Try again shortly.',
+      };
+
+      function refusal() {
+        return new TemplateExpansionError(
+          'The value of extra contains a control character and cannot be used in the agent command.',
+        );
+      }
+
+      function failingActivation(error: Error) {
+        const base = buildResumeDeps();
+        return buildResumeDeps({
+          workerManager: {
+            ...base.workerManager,
+            activateAgentWorkerPty: mock(async () => { throw error; }),
+          },
+        });
+      }
+
+      function failingSave() {
+        const base = buildResumeDeps();
+        return buildResumeDeps({
+          sessionRepository: {
+            ...base.sessionRepository,
+            save: mock(async () => { throw new Error('DB write failed at /secret/path'); }),
+          },
+        });
+      }
+
+      function expectRolledBack(deps: SessionPauseResumeDeps) {
+        expect(deps.getSession('session-1')).toBeUndefined();
+        expect(deps.sessionRepository.restorePause).toHaveBeenCalledWith('session-1', '2026-01-01T00:00:00.000Z', {
+          pausedAt: '2026-01-01T00:00:00.000Z',
+          origin: null,
+        });
+      }
+
+      it('rethrows the refusal of the agent command as the same error object, after the rollback', async () => {
+        const error = refusal();
+        const deps = failingActivation(error);
+
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toBe(error);
+        expectRolledBack(deps);
+      });
+
+      it('answers session_start_failed for another activation failure, with no text of the cause', async () => {
+        const deps = failingActivation(new Error('spawn failed for /home/someone'));
+
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject(START_FAILED);
+        expectRolledBack(deps);
+      });
+
+      it('answers session_start_failed when saving the resumed state fails', async () => {
+        const deps = failingSave();
+
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject(START_FAILED);
+        expect(deps.workerManager.killWorker).toHaveBeenCalledTimes(1);
+        expectRolledBack(deps);
+      });
+
+      it('rolls back with no worker started when the repository environment cannot be read', async () => {
+        const deps = buildResumeDeps({
+          getRepositoryEnvVars: mock(async () => { throw new Error('env lookup failed'); }),
+        });
+
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject(START_FAILED);
+        expect(deps.workerManager.activateAgentWorkerPty).not.toHaveBeenCalled();
+        expect(deps.workerManager.killWorker).not.toHaveBeenCalled();
+        expectRolledBack(deps);
+      });
+
+      it('rolls back with no worker started when the output path cannot be resolved', async () => {
+        const deps = buildResumeDeps({
+          getPathResolverForSession: mock(() => { throw new Error('no data path'); }),
+        });
+
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject(START_FAILED);
+        expect(deps.workerManager.activateAgentWorkerPty).not.toHaveBeenCalled();
+        expect(deps.workerManager.killWorker).not.toHaveBeenCalled();
+        expectRolledBack(deps);
+      });
+
+      for (const holder of ['conversion', 'parameters'] as const) {
+        it(`answers session_busy while the lifecycle lock is held for ${holder}`, async () => {
+          const deps = buildResumeDeps();
+          const service = new SessionPauseResumeService(deps);
+          service.acquireLifecycleLock('session-1', holder);
+
+          await expect(service.resumeSession('session-1')).rejects.toMatchObject(BUSY);
+          expect(deps.workerManager.activateAgentWorkerPty).not.toHaveBeenCalled();
+        });
+      }
+
+      it('refuses new spawns first, then stops every embedded agent of the session before it leaves memory', async () => {
+        const first = buildInternalEmbeddedAgentWorker({ id: 'e-first' });
+        const second = buildInternalEmbeddedAgentWorker({ id: 'e-second' });
+        let session: InternalSession | undefined;
+        const calls: string[] = [];
+        const deps = buildResumeDeps({
+          workerManager: {
+            killWorker: mock(async () => {}),
+            restoreWorkersFromPersistence: mock(
+              () => new Map<string, InternalWorker>([['e-first', first], ['e-second', second]]),
+            ),
+            activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
+          },
+          getPathResolverForSession: mock(() => { throw new Error('no data path'); }),
+          deactivateEmbeddedAgentWorker: mock(async (_sessionId: string, workerId: string) => {
+            calls.push(`deactivate:${workerId}:${session?.endedBy}`);
+          }),
+        });
+        const setSession = deps.setSession;
+        deps.setSession = (id, value) => {
+          session = value;
+          setSession(id, value);
+        };
+        const deleteSession = deps.deleteSession;
+        deps.deleteSession = (id) => {
+          calls.push('delete-session');
+          deleteSession(id);
+        };
+
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject(START_FAILED);
+
+        expect(calls).toEqual(['deactivate:e-first:pause', 'deactivate:e-second:pause', 'delete-session']);
+      });
+
+      it('still answers null when the row does not exist', async () => {
+        const service = new SessionPauseResumeService(createMockDeps());
+
+        expect(await service.resumeSession('session-1')).toBeNull();
+      });
+
+      for (const [label, build] of [
+        ['the agent command is refused', () => failingActivation(refusal())],
+        ['activation fails', () => failingActivation(new Error('boom'))],
+        ['saving fails', () => failingSave()],
+      ] as const) {
+        it(`answers null to the lock holder's resume when ${label}`, async () => {
+          const deps = build();
+
+          expect(await new SessionPauseResumeService(deps).resumeAsLifecycleLockHolder('session-1')).toBeNull();
+          expectRolledBack(deps);
+        });
+      }
+    });
 
     it('runs the pause command once, after every worker is down and before the session is saved', async () => {
       const log: string[] = [];
@@ -596,7 +766,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('session-1');
+      const result = await service.pauseSession('session-1', 'user');
 
       expect(result).toEqual({ paused: true, pauseCommandResult: { success: true, output: 'stopped' } });
       expect(runSessionHookCommand).toHaveBeenCalledTimes(1);
@@ -618,7 +788,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      await service.pauseSession('session-1', 'caller-session-9');
+      await service.pauseSession('session-1', 'user', 'caller-session-9');
 
       expect(runSessionHookCommand).toHaveBeenCalledWith(
         'pause',
@@ -636,7 +806,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('session-1');
+      const result = await service.pauseSession('session-1', 'user');
 
       expect(result).toEqual({ paused: true, pauseCommandResult: { success: false, error: 'exit 3' } });
       expect(deps.sessionRepository.save).toHaveBeenCalledTimes(1);
@@ -653,7 +823,7 @@ describe('SessionPauseResumeService', () => {
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('session-1');
+      const result = await service.pauseSession('session-1', 'user');
 
       expect(result).toEqual({ paused: true, pauseCommandResult: { success: false, error: 'spawn exploded' } });
       expect(deps.sessionRepository.save).toHaveBeenCalledTimes(1);
@@ -664,7 +834,7 @@ describe('SessionPauseResumeService', () => {
       const deps = createMockDeps({ getSession: () => session });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.pauseSession('session-1');
+      const result = await service.pauseSession('session-1', 'user');
 
       expect(result).toEqual({ paused: true });
       expect('pauseCommandResult' in result).toBe(false);
@@ -692,6 +862,7 @@ describe('SessionPauseResumeService', () => {
           ...base.workerManager,
           activateAgentWorkerPty: mock(async () => {
             log.push('activate');
+            return { spawned: true, startedNewConversation: false, initialPromptAttached: false };
           }),
         },
         setSession: mock(() => {
@@ -789,6 +960,27 @@ describe('SessionPauseResumeService', () => {
       expect(await resumeWithRecordingLogger(false)).toHaveLength(0);
     });
 
+    for (const asked of [false, true]) {
+      it(`a resume of a server pause runs the resume command only when asked (asked: ${asked})`, async () => {
+        const runSessionHookCommand = mock(async () => ({ success: true }));
+        const persisted = buildPersistedWorktreeSession({
+          id: 'session-1',
+          serverPid: null,
+          pausedAt: '2026-01-01T00:00:00.000Z',
+          pausedOrigin: 'server',
+        });
+        const base = buildResumeDeps({ runSessionHookCommand });
+        const service = new SessionPauseResumeService({
+          ...base,
+          sessionRepository: { ...base.sessionRepository, findById: mock(async () => persisted) },
+        });
+
+        expect(await service.resumeSessionPausedByServer('session-1', asked)).not.toBeNull();
+
+        expect(runSessionHookCommand).toHaveBeenCalledTimes(asked ? 1 : 0);
+      });
+    }
+
     it('still resumes when the resume command fails or throws', async () => {
       for (const runSessionHookCommand of [
         mock(async () => ({ success: false, error: 'compose down' })),
@@ -818,10 +1010,10 @@ describe('SessionPauseResumeService', () => {
     });
 
     it('does not run the resume command when the resume is refused', async () => {
-      const deps = buildResumeDeps({ pathExists: mock(async () => false) });
+      const deps = buildResumeDeps({ checkFolder: mock(async (): Promise<FolderCheck> => ({ outcome: 'missing' })) });
       const service = new SessionPauseResumeService(deps);
 
-      expect(await service.resumeSession('session-1')).toBeNull();
+      await expect(service.resumeSession('session-1')).rejects.toThrow(SessionFolderUnavailableError);
       expect(deps.runSessionHookCommand).not.toHaveBeenCalled();
     });
 
@@ -891,29 +1083,77 @@ describe('SessionPauseResumeService', () => {
         SessionOrphanedError
       );
       // Path existence must not even be checked for orphaned sessions.
-      expect(deps.pathExists).not.toHaveBeenCalled();
+      expect(deps.checkFolder).not.toHaveBeenCalled();
       // No session-mutating side effects must occur for orphaned sessions.
       expect(deps.workerManager.restoreWorkersFromPersistence).not.toHaveBeenCalled();
       expect(deps.setSession).not.toHaveBeenCalled();
       expect(deps.sessionRepository.update).not.toHaveBeenCalled();
+      expect(deps.sessionRepository.restorePause).not.toHaveBeenCalled();
       expect(deps.sessionRepository.save).not.toHaveBeenCalled();
     });
 
-    it('should return null if path no longer exists', async () => {
-      const persisted = buildPersistedWorktreeSession({ id: 'session-1', serverPid: null, pausedAt: '2026-01-01T00:00:00.000Z' });
-      const deps = createMockDeps({
-        sessionRepository: {
-          ...createMockDeps().sessionRepository,
-          findById: mock(async () => persisted),
-        },
-        pathExists: mock(async () => false),
+    const unavailable = [
+      {
+        folder: { outcome: 'missing' } as FolderCheck,
+        apiCode: 'session_folder_missing',
+        message: "This session's folder was not found. Put it back, then resume again.",
+      },
+      {
+        folder: { outcome: 'unknown', code: 'EACCES' } as FolderCheck,
+        apiCode: 'session_folder_unreadable',
+        message: "This session's folder could not be read (EACCES). Fix the access, then resume again.",
+      },
+    ];
+    // Both kinds of paused row have the same shape: a person's pause and the start-up one.
+    const pausedRows = [
+      { pausedBy: 'a person', pid: null },
+      { pausedBy: 'the server start', pid: undefined },
+    ];
+    for (const { folder, apiCode, message } of unavailable) {
+      for (const { pausedBy, pid } of pausedRows) {
+        it(`refuses a session paused by ${pausedBy} when the folder is ${folder.outcome}, changing nothing`, async () => {
+          const persisted = buildPersistedWorktreeSession({
+            id: 'session-1',
+            serverPid: pid,
+            pausedAt: '2026-01-01T00:00:00.000Z',
+            workers: [buildPersistedAgentWorker({ id: 'w1', pid: null })],
+          });
+          const deps = createMockDeps({
+            sessionRepository: {
+              ...createMockDeps().sessionRepository,
+              findById: mock(async () => persisted),
+            },
+            checkFolder: mock(async () => folder),
+          });
+          const service = new SessionPauseResumeService(deps);
+
+          const error = await service.resumeSession('session-1').catch((e: unknown) => e);
+
+          expect(error).toBeInstanceOf(SessionFolderUnavailableError);
+          expect(error).toMatchObject({ statusCode: 409, code: apiCode, message, outcome: folder.outcome });
+          expect(deps.workerManager.restoreWorkersFromPersistence).not.toHaveBeenCalled();
+          expect(deps.setSession).not.toHaveBeenCalled();
+          expect(deps.sessionRepository.save).not.toHaveBeenCalled();
+          expect(deps.sessionRepository.update).not.toHaveBeenCalled();
+          expect(deps.sessionRepository.restorePause).not.toHaveBeenCalled();
+          expect(service.peekLifecycleLockHolder('session-1')).toBeUndefined();
+        });
+      }
+
+      it(`answers null to the conversion's resume when the folder is ${folder.outcome}`, async () => {
+        const persisted = buildPersistedWorktreeSession({ id: 'session-1', serverPid: null });
+        const deps = createMockDeps({
+          sessionRepository: {
+            ...createMockDeps().sessionRepository,
+            findById: mock(async () => persisted),
+          },
+          checkFolder: mock(async () => folder),
+        });
+        const service = new SessionPauseResumeService(deps);
+
+        expect(await service.resumeAsLifecycleLockHolder('session-1')).toBeNull();
       });
-      const service = new SessionPauseResumeService(deps);
-
-      const result = await service.resumeSession('session-1');
-
-      expect(result).toBeNull();
-    });
+    }
 
     it('should activate the agent worker on resume without carrying any templateVars', async () => {
       const agentWorker = buildInternalAgentWorker({ id: 'w1' });
@@ -923,7 +1163,7 @@ describe('SessionPauseResumeService', () => {
         pausedAt: '2026-01-01T00:00:00.000Z',
         workers: [buildPersistedAgentWorker({ id: 'w1', agentId: 'test-agent' })],
       });
-      const activate = mock(async (..._args: unknown[]) => {});
+      const activate = mock(async (..._args: unknown[]) => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       const deps = createMockDeps({
         sessionRepository: {
           ...createMockDeps().sessionRepository,
@@ -934,7 +1174,7 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => new Map([['w1', agentWorker]])),
           activateAgentWorkerPty: activate,
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
         toPublicSession: mock(() => buildWorktreeSession({ id: 'session-1' })),
       });
@@ -968,8 +1208,8 @@ describe('SessionPauseResumeService', () => {
         ],
       });
 
-      const activateAgent = mock(async (_worker: unknown, _params: { session: InternalSession }) => {});
-      const activateTerminal = mock(async (_worker: unknown, _params: { session: InternalSession }) => {});
+      const activateAgent = mock(async (_worker: unknown, _params: { session: InternalSession }) => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
+      const activateTerminal = mock(async (_worker: unknown, _params: { session: InternalSession }) => ({ spawned: true }));
       const deps = createMockDeps({
         sessionRepository: {
           ...createMockDeps().sessionRepository,
@@ -1022,8 +1262,8 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
-          activateAgentWorkerPty: mock(async () => {}),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
         toPublicSession: mock(() => mockPublicSession),
         getSessionLifecycleCallbacks: () => ({ onSessionResumed }),
@@ -1075,8 +1315,8 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
-          activateAgentWorkerPty: mock(async () => {}),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
@@ -1114,8 +1354,8 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
-          activateAgentWorkerPty: mock(async () => {}),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
         toPublicSession: mock(() => mockPublicSession),
         getWorkerActivityState: mock((sessionId: string, workerId: string) =>
@@ -1152,8 +1392,8 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => new Map()),
-          activateAgentWorkerPty: mock(async () => {}),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
@@ -1161,9 +1401,8 @@ describe('SessionPauseResumeService', () => {
       // Start first resume (will be blocked)
       const resume1 = service.resumeSession('session-1');
 
-      // Second resume should return null immediately due to concurrency guard
-      const result2 = await service.resumeSession('session-1');
-      expect(result2).toBeNull();
+      // Second resume is rejected immediately by the concurrency guard
+      await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_busy' });
 
       // Unblock first resume
       resolveResume!();
@@ -1180,11 +1419,11 @@ describe('SessionPauseResumeService', () => {
         // waited for the conversion to finish would still be pending here.
         const resultPromise = service.resumeSession('session-1');
         const raceOutcome = await Promise.race([
-          resultPromise.then(() => 'settled' as const),
+          resultPromise.then(() => 'settled' as const, () => 'settled' as const),
           new Promise<'timed-out'>((resolve) => setTimeout(() => resolve('timed-out'), 20)),
         ]);
         expect(raceOutcome).toBe('settled');
-        expect(await resultPromise).toBeNull();
+        await expect(resultPromise).rejects.toMatchObject({ code: 'session_busy' });
         // `sessionRepository.findById` is only reached once the guard clears --
         // a rejection that had actually started the resume would have called it.
         expect(deps.sessionRepository.findById).not.toHaveBeenCalled();
@@ -1206,8 +1445,7 @@ describe('SessionPauseResumeService', () => {
         const service = new SessionPauseResumeService(deps);
 
         const resume1 = service.resumeSession('session-1');
-        const result2 = await service.resumeSession('session-1');
-        expect(result2).toBeNull();
+        await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_busy' });
         expect(service.peekLifecycleLockHolder('session-1')).toBe('resume');
 
         resolveResume();
@@ -1227,9 +1465,7 @@ describe('SessionPauseResumeService', () => {
           deps.setSession('session-1', session);
           expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(true);
 
-          const result = await service.resumeSession('session-1');
-
-          expect(result).toBeNull();
+          await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_busy' });
           expect(deps.sessionRepository.findById).not.toHaveBeenCalled();
         },
       );
@@ -1281,8 +1517,8 @@ describe('SessionPauseResumeService', () => {
           workerManager: {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => new Map([['w1', agentWorker]])),
-            activateAgentWorkerPty: mock(async () => {}),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           ...overrides,
         });
@@ -1407,14 +1643,13 @@ describe('SessionPauseResumeService', () => {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => new Map([['w1', buildInternalAgentWorker({ id: 'w1' })]])),
             activateAgentWorkerPty: mock(async () => { throw new Error('PTY activation failed'); }),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
         });
 
-        const result = await new SessionPauseResumeService(deps).resumeSession('session-1');
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
         await settle();
 
-        expect(result).toBeNull();
         expect(calls).toEqual([]);
         expect(deps.flushDeferredNotifications).not.toHaveBeenCalled();
       });
@@ -1430,10 +1665,9 @@ describe('SessionPauseResumeService', () => {
           },
         });
 
-        const result = await new SessionPauseResumeService(deps).resumeSession('session-1');
+        await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
         await settle();
 
-        expect(result).toBeNull();
         expect(calls).toEqual([]);
         expect(deps.flushDeferredNotifications).not.toHaveBeenCalled();
       });
@@ -1470,20 +1704,18 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
           activateAgentWorkerPty: mock(async () => { throw new Error('PTY activation failed'); }),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.resumeSession('session-1');
-
-      expect(result).toBeNull();
+      await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
       // Session removed from memory
       expect(deps.deleteSession).toHaveBeenCalledWith('session-1');
       // Paused state restored in DB
-      expect(deps.sessionRepository.update).toHaveBeenCalledWith('session-1', {
-        serverPid: null,
+      expect(deps.sessionRepository.restorePause).toHaveBeenCalledWith('session-1', '2026-01-01T00:00:00.000Z', {
         pausedAt: '2026-01-01T00:00:00.000Z',
+        origin: null,
       });
     });
 
@@ -1509,23 +1741,144 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
-          activateAgentWorkerPty: mock(async () => {}),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+            worker.pty = {} as InternalAgentWorker['pty'];
+            return { spawned: true, startedNewConversation: false, initialPromptAttached: false };
+          }),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.resumeSession('session-1');
-
-      expect(result).toBeNull();
+      await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
       // Workers killed on rollback
       expect(deps.workerManager.killWorker).toHaveBeenCalledTimes(1);
       // Session removed from memory
       expect(deps.deleteSession).toHaveBeenCalledWith('session-1');
       // Paused state restored via the rollback's own sessionRepository.update call
-      expect(deps.sessionRepository.update).toHaveBeenCalledWith('session-1', {
-        serverPid: null,
+      expect(deps.sessionRepository.restorePause).toHaveBeenCalledWith('session-1', '2026-01-01T00:00:00.000Z', {
         pausedAt: '2026-01-01T00:00:00.000Z',
+        origin: null,
+      });
+    });
+
+    it('stops the terminal of a worker a restart took over, along with the others, when the resume rolls back', async () => {
+      const replaced = buildInternalAgentWorker({ id: 'w1' });
+      const other = buildInternalAgentWorker({ id: 'w2' });
+      const persisted = buildPersistedWorktreeSession({ id: 'session-1', serverPid: null });
+      const killWorker = mock(async () => {});
+      const appendRestoreBoundaryMarker = mock(async () => {});
+      const deps = createMockDeps({
+        appendRestoreBoundaryMarker,
+        sessionRepository: {
+          ...createMockDeps().sessionRepository,
+          findById: mock(async () => persisted),
+          update: mock(async () => true),
+          save: mock(async () => { throw new Error('DB write failed'); }),
+        },
+        workerManager: {
+          killWorker,
+          restoreWorkersFromPersistence: mock(() => new Map([['w1', replaced], ['w2', other]])),
+          activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+            worker.pty = {} as InternalAgentWorker['pty'];
+            if (worker === replaced) throw new ActivationSupersededError();
+            return { spawned: true, startedNewConversation: false, initialPromptAttached: false };
+          }),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
+        } satisfies SessionPauseResumeDeps['workerManager'],
+      });
+
+      await expect(new SessionPauseResumeService(deps).resumeSession('session-1'))
+        .rejects.toMatchObject({ code: 'session_start_failed' });
+
+      expect(appendRestoreBoundaryMarker.mock.calls).toHaveLength(1);
+      expect(killWorker.mock.calls as unknown[][]).toEqual([[replaced, 'session-1'], [other, 'session-1']]);
+    });
+
+    // Both rollback paths restore the row through the save gate. `failingStep`
+    // makes the resume take one path or the other.
+    describe.each([
+      { failingStep: 'PTY activation' as const },
+      { failingStep: 'the resumed-state save' as const },
+    ])('rollback after $failingStep fails: the save gate', ({ failingStep }) => {
+      function setupFailingResume() {
+        const persisted = buildPersistedWorktreeSession({
+          id: 'session-1',
+          workers: [buildPersistedAgentWorker({ id: 'w1' })],
+          serverPid: null,
+          pausedAt: '2024-01-01T00:00:00.000Z',
+        });
+        const writes: string[] = [];
+        const saveGate = new SessionSaveGate();
+        const deps = createMockDeps({
+          saveGate,
+          sessionRepository: {
+            ...createMockDeps().sessionRepository,
+            findById: mock(async () => persisted),
+            save: mock(async () => {
+              if (failingStep === 'the resumed-state save') throw new Error('DB write failed');
+            }),
+            restorePause: mock(async () => {
+              writes.push('paused state');
+              return true;
+            }),
+          },
+          workerManager: {
+            killWorker: mock(async () => {}),
+            restoreWorkersFromPersistence: mock(
+              () => new Map<string, InternalWorker>([['w1', buildInternalAgentWorker({ id: 'w1' })]]),
+            ),
+            activateAgentWorkerPty: mock(async () => {
+              if (failingStep === 'PTY activation') throw new Error('PTY activation failed');
+              return { spawned: true, startedNewConversation: false, initialPromptAttached: false };
+            }),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
+          },
+        });
+        const resumedObject = () => (deps.setSession as ReturnType<typeof mock>).mock.calls[0]![1] as InternalSession;
+        return { service: new SessionPauseResumeService(deps), deps, saveGate, writes, resumedObject };
+      }
+
+      it('writes the paused state only after a save in flight has settled', async () => {
+        const { service, deps, saveGate, writes, resumedObject } = setupFailingResume();
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let exitSave: Promise<void> | undefined;
+        (deps.setSession as ReturnType<typeof mock>).mockImplementation((_id: string, session: InternalSession) => {
+          exitSave = saveGate.track(session, async () => {
+            await released;
+            writes.push('exit save');
+          });
+        });
+
+        const resuming = service.resumeSession('session-1').catch((error: unknown) => error);
+        await Bun.sleep(20);
+        release();
+
+        expect(await resuming).toMatchObject({ code: 'session_start_failed' });
+        await exitSave;
+        expect(resumedObject().id).toBe('session-1');
+        expect(writes).toEqual(['exit save', 'paused state']);
+      });
+
+      it('refuses a save requested after the rollback', async () => {
+        const { service, saveGate, resumedObject } = setupFailingResume();
+
+        await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
+
+        const run = mock(async () => {});
+        await expect(saveGate.track(resumedObject(), run)).rejects.toBeInstanceOf(SessionPausingError);
+        expect(run).not.toHaveBeenCalled();
+      });
+
+      it('completes and restores the paused state when no save is in flight', async () => {
+        const { service, writes } = setupFailingResume();
+
+        await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
+
+        expect(writes).toEqual(['paused state']);
       });
     });
 
@@ -1583,16 +1936,14 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
           activateAgentWorkerPty: mock(async () => { throw new Error('PTY activation failed'); }),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
         activateEmbeddedAgentWorker,
         deactivateEmbeddedAgentWorker,
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.resumeSession('session-1');
-
-      expect(result).toBeNull();
+      await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
       // The embedded-agent worker activated successfully before the PTY
       // worker's activation threw.
       expect(activateEmbeddedAgentWorker).toHaveBeenCalledWith('session-1', 'w-emb');
@@ -1641,17 +1992,18 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
-          activateAgentWorkerPty: mock(async () => {}),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
+            worker.pty = {} as InternalAgentWorker['pty'];
+            return { spawned: true, startedNewConversation: false, initialPromptAttached: false };
+          }),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
         activateEmbeddedAgentWorker,
         deactivateEmbeddedAgentWorker,
       });
       const service = new SessionPauseResumeService(deps);
 
-      const result = await service.resumeSession('session-1');
-
-      expect(result).toBeNull();
+      await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_start_failed' });
       expect(deactivateEmbeddedAgentWorker).toHaveBeenCalledWith('session-1', 'w-emb');
       // PTY worker cleanup preserved.
       expect(deps.workerManager.killWorker).toHaveBeenCalledTimes(1);
@@ -1672,7 +2024,7 @@ describe('SessionPauseResumeService', () => {
       // params record. Bun's `mock(async () => {})` infers `args: []`, which
       // would otherwise make `[1]` a tuple-out-of-range type error (TS2493).
       const activateAgentMock = mock(
-        async (_worker: unknown, _params: { revived: boolean }) => {},
+        async (_worker: unknown, _params: { revived: boolean }) => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }),
       );
       const deps = createMockDeps({
         sessionRepository: {
@@ -1684,7 +2036,7 @@ describe('SessionPauseResumeService', () => {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
           activateAgentWorkerPty: activateAgentMock,
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
@@ -1706,7 +2058,7 @@ describe('SessionPauseResumeService', () => {
       });
 
       const activateTerminalMock = mock(
-        async (_worker: unknown, _params: { revived: boolean }) => {},
+        async (_worker: unknown, _params: { revived: boolean }) => ({ spawned: true }),
       );
       const deps = createMockDeps({
         sessionRepository: {
@@ -1717,7 +2069,7 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
-          activateAgentWorkerPty: mock(async () => {}),
+          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
           activateTerminalWorkerPty: activateTerminalMock,
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
@@ -1754,8 +2106,8 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
-          activateAgentWorkerPty: mock(async () => {}),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
@@ -1786,8 +2138,8 @@ describe('SessionPauseResumeService', () => {
         workerManager: {
           killWorker: mock(async () => {}),
           restoreWorkersFromPersistence: mock(() => restoredWorkers),
-          activateAgentWorkerPty: mock(async () => {}),
-          activateTerminalWorkerPty: mock(async () => {}),
+          activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+          activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
         } satisfies SessionPauseResumeDeps['workerManager'],
       });
       const service = new SessionPauseResumeService(deps);
@@ -1851,9 +2203,11 @@ describe('SessionPauseResumeService', () => {
             // `activateAgentWorkerPty` / `activateTerminalWorkerPty` do.
             activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
               worker.pty = { pid: NEW_AGENT_PID } as InternalAgentWorker['pty'];
+              return { spawned: true, startedNewConversation: false, initialPromptAttached: false };
             }),
             activateTerminalWorkerPty: mock(async (worker: InternalTerminalWorker) => {
               worker.pty = { pid: NEW_TERMINAL_PID } as InternalTerminalWorker['pty'];
+              return { spawned: true };
             }),
           } satisfies SessionPauseResumeDeps['workerManager'],
         });
@@ -1902,8 +2256,8 @@ describe('SessionPauseResumeService', () => {
           workerManager: {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
-            activateAgentWorkerPty: mock(async () => {}),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
         });
         const service = new SessionPauseResumeService(deps);
@@ -1915,7 +2269,7 @@ describe('SessionPauseResumeService', () => {
         expect(notifiedWorkerIds.sort()).toEqual(['w1', 'w2']);
       });
 
-      it('tells the marker a fresh conversation started only for the worker that held the fresh-start sentinel', async () => {
+      it('tells the marker a fresh conversation started only for the worker whose activation reports one', async () => {
         const converted = buildInternalAgentWorker({ id: 'w-converted', sdkSessionId: FRESH_START_SDK_SESSION_ID });
         const ordinary = buildInternalAgentWorker({ id: 'w-ordinary', sdkSessionId: 'conversation-1' });
         const restoredWorkers = new Map<string, InternalWorker>([
@@ -1934,11 +2288,13 @@ describe('SessionPauseResumeService', () => {
           workerManager: {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
-            // The real activation replaces the sentinel with a minted id; mimic that.
+            // The real activation replaces the sentinel with a minted id and reports it; mimic that.
             activateAgentWorkerPty: mock(async (worker: InternalAgentWorker) => {
-              if (worker.sdkSessionId === FRESH_START_SDK_SESSION_ID) worker.sdkSessionId = 'minted-id';
+              if (worker.sdkSessionId !== FRESH_START_SDK_SESSION_ID) return { spawned: true, startedNewConversation: false, initialPromptAttached: false };
+              worker.sdkSessionId = 'minted-id';
+              return { spawned: true, startedNewConversation: true, initialPromptAttached: false };
             }),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
         });
 
@@ -1949,6 +2305,34 @@ describe('SessionPauseResumeService', () => {
         );
         expect(freshFlagByWorker).toEqual({ 'w-converted': true, 'w-ordinary': false });
       });
+
+      it.each([true, false])(
+        'gives the marker what the activation reports (%p) for a worker with an ordinary conversation id',
+        async (startedNewConversation) => {
+          const worker = buildInternalAgentWorker({ id: 'w1', sdkSessionId: 'conversation-1' });
+          const persisted = buildPersistedWorktreeSession({ id: 'session-1', serverPid: null, pausedAt: '2026-01-01T00:00:00.000Z' });
+          const appendRestoreBoundaryMarker = mock(async (_worker: InternalWorker, _s: string, _r: SessionDataPathResolver, _d: Date, _fresh?: boolean) => {});
+          const deps = createMockDeps({
+            sessionRepository: {
+              ...createMockDeps().sessionRepository,
+              findById: mock(async () => persisted),
+              update: mock(async () => true),
+            },
+            appendRestoreBoundaryMarker,
+            workerManager: {
+              killWorker: mock(async () => {}),
+              restoreWorkersFromPersistence: mock(() => new Map<string, InternalWorker>([['w1', worker]])),
+              activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation, initialPromptAttached: false })),
+              activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
+            } satisfies SessionPauseResumeDeps['workerManager'],
+          });
+
+          await new SessionPauseResumeService(deps).resumeSession('session-1');
+
+          expect(appendRestoreBoundaryMarker.mock.calls.map((call) => call[4])).toEqual([startedNewConversation]);
+          expect(worker.sdkSessionId).toBe('conversation-1');
+        },
+      );
 
       it('calls appendRestoreBoundaryMarker before sessionRepository.save', async () => {
         const agentWorker = buildInternalAgentWorker({ id: 'w1' });
@@ -1977,8 +2361,8 @@ describe('SessionPauseResumeService', () => {
           workerManager: {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
-            activateAgentWorkerPty: mock(async () => {}),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
         });
         const service = new SessionPauseResumeService(deps);
@@ -2014,8 +2398,8 @@ describe('SessionPauseResumeService', () => {
           workerManager: {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
-            activateAgentWorkerPty: mock(async () => {}),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           activateEmbeddedAgentWorker,
         });
@@ -2025,6 +2409,38 @@ describe('SessionPauseResumeService', () => {
 
         expect(result).not.toBeNull();
         expect(activateEmbeddedAgentWorker).toHaveBeenCalledWith('session-1', 'w-emb');
+      });
+
+      it('refuses the whole resume when the shutdown refuses the auto-activation', async () => {
+        const embeddedWorker = buildInternalEmbeddedAgentWorker({
+          id: 'w-emb',
+          deliverInitialPromptOnActivation: true,
+        });
+        const persisted = buildPersistedWorktreeSession({
+          id: 'session-1',
+          serverPid: null,
+          pausedAt: '2026-01-01T00:00:00.000Z',
+          initialPrompt: 'Please summarize the repo',
+          initialPromptDelivered: false,
+        });
+        const deps = createMockDeps({
+          sessionRepository: {
+            ...createMockDeps().sessionRepository,
+            findById: mock(async () => persisted),
+            update: mock(async () => true),
+          },
+          workerManager: {
+            ...createMockDeps().workerManager,
+            restoreWorkersFromPersistence: mock(() => new Map([['w-emb', embeddedWorker]])),
+          },
+          activateEmbeddedAgentWorker: mock(async () => {
+            throw new ServerStoppingError();
+          }),
+        });
+        const service = new SessionPauseResumeService(deps);
+
+        await expect(service.resumeSession('session-1')).rejects.toBeInstanceOf(ServerStoppingError);
+        expect(deps.deleteSession).toHaveBeenCalledWith('session-1');
       });
 
       it('does NOT auto-activate a revived embedded-agent worker whose prompt was already delivered', async () => {
@@ -2051,8 +2467,8 @@ describe('SessionPauseResumeService', () => {
           workerManager: {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
-            activateAgentWorkerPty: mock(async () => {}),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           activateEmbeddedAgentWorker,
         });
@@ -2087,8 +2503,8 @@ describe('SessionPauseResumeService', () => {
           workerManager: {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
-            activateAgentWorkerPty: mock(async () => {}),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           activateEmbeddedAgentWorker,
         });
@@ -2122,8 +2538,8 @@ describe('SessionPauseResumeService', () => {
           workerManager: {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
-            activateAgentWorkerPty: mock(async () => {}),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           activateEmbeddedAgentWorker,
         });
@@ -2158,8 +2574,8 @@ describe('SessionPauseResumeService', () => {
           workerManager: {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
-            activateAgentWorkerPty: mock(async () => {}),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           activateEmbeddedAgentWorker,
         });
@@ -2205,8 +2621,8 @@ describe('SessionPauseResumeService', () => {
           workerManager: {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => restoredWorkers),
-            activateAgentWorkerPty: mock(async () => {}),
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
           activateEmbeddedAgentWorker,
         });
@@ -2244,8 +2660,8 @@ describe('SessionPauseResumeService', () => {
         });
 
         const activateEmbeddedAgentWorker = mock(async () => {});
-        const activateAgentWorkerPty = mock(async () => {});
-        const activateTerminalWorkerPty = mock(async () => {});
+        const activateAgentWorkerPty = mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
+        const activateTerminalWorkerPty = mock(async () => ({ spawned: true }));
         const deps = createMockDeps({
           sessionRepository: {
             ...createMockDeps().sessionRepository,
@@ -2293,7 +2709,7 @@ describe('SessionPauseResumeService', () => {
         workers: [buildPersistedAgentWorker({ id: 'w1', agentId: 'test-agent' })],
       });
       const findById = mock(async () => persisted);
-      const activateAgentWorkerPty = mock(async () => {});
+      const activateAgentWorkerPty = mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       const service = new SessionPauseResumeService(
         createMockDeps({
           sessionRepository: { ...createMockDeps().sessionRepository, findById, update: mock(async () => true) },
@@ -2301,7 +2717,7 @@ describe('SessionPauseResumeService', () => {
             killWorker: mock(async () => {}),
             restoreWorkersFromPersistence: mock(() => new Map([['w1', buildInternalAgentWorker({ id: 'w1' })]])),
             activateAgentWorkerPty,
-            activateTerminalWorkerPty: mock(async () => {}),
+            activateTerminalWorkerPty: mock(async () => ({ spawned: true })),
           } satisfies SessionPauseResumeDeps['workerManager'],
         }),
       );
@@ -2309,7 +2725,7 @@ describe('SessionPauseResumeService', () => {
       expect(service.acquireLifecycleLock('session-1', 'parameters')).toBe(true);
       expect(service.acquireLifecycleLock('session-1', 'conversion')).toBe(false);
       expect(service.acquireDeletionLock('session-1')).toBe(false);
-      expect(await service.resumeSession('session-1')).toBeNull();
+      await expect(service.resumeSession('session-1')).rejects.toMatchObject({ code: 'session_busy' });
       expect(findById).not.toHaveBeenCalled();
       expect(activateAgentWorkerPty).not.toHaveBeenCalled();
       expect(service.peekLifecycleLockHolder('session-1')).toBe('parameters');
@@ -2318,5 +2734,222 @@ describe('SessionPauseResumeService', () => {
       expect(await service.resumeSession('session-1')).not.toBeNull();
       expect(activateAgentWorkerPty).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe('who paused a session', () => {
+  const EARLIER = '2024-01-01T01:00:00.000Z';
+  const LATER = '2024-02-02T00:00:00.000Z';
+
+  function pausedRow(over: Partial<PersistedSession> = {}): PersistedSession {
+    return { ...buildPersistedWorktreeSession({ id: 'session-1', serverPid: null, workers: [] }), ...over } as PersistedSession;
+  }
+
+  /** A service over one stored row that `save` and `update` change. */
+  function setup(initial: PersistedSession | null, over: Partial<SessionPauseResumeDeps> = {}) {
+    const updates: SessionUpdateFields[] = [];
+    const restores: Parameters<SessionRepository['restorePause']>[] = [];
+    const base = createMockDeps(over);
+    const deps: SessionPauseResumeDeps = {
+      ...base,
+      sessionRepository: {
+        ...base.sessionRepository,
+        findById: mock(async () => initial),
+        update: mock(async (_id: string, fields: SessionUpdateFields) => {
+          updates.push(fields);
+          return true;
+        }),
+        restorePause: mock(async (...args: Parameters<SessionRepository['restorePause']>) => {
+          restores.push(args);
+          return true;
+        }),
+      },
+    };
+    return {
+      service: new SessionPauseResumeService(deps),
+      deps,
+      updates,
+      restores,
+    };
+  }
+
+  const failingActivation: SessionPauseResumeDeps['workerManager'] = {
+    killWorker: mock(async () => {}),
+    restoreWorkersFromPersistence: mock(() => new Map([['w1', buildInternalTerminalWorker({ id: 'w1' })]])),
+    activateAgentWorkerPty: mock(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false })),
+    activateTerminalWorkerPty: mock(async () => { throw new Error('cannot start'); }),
+  };
+
+  for (const origin of ['user', 'agent', 'server'] as const) {
+    it(`pauseSession stores the origin ${origin} with the pause time`, async () => {
+      const session = buildInternalWorktreeSession();
+      const deps = createMockDeps({ getSession: () => session });
+
+      await new SessionPauseResumeService(deps).pauseSession(session.id, origin);
+
+      const [saved] = (deps.sessionRepository.save as ReturnType<typeof mock>).mock.calls[0] as [PersistedSession];
+      expect(saved.pausedAt).toBeDefined();
+      expect(saved.pausedOrigin).toBe(origin);
+    });
+  }
+
+  for (const origin of ['user', 'agent', 'server', undefined] as const) {
+    it(`a resume that fails keeps the pause it found (origin ${origin ?? 'unknown'})`, async () => {
+      const { service, restores } = setup(pausedRow({ pausedAt: EARLIER, pausedOrigin: origin }), {
+        workerManager: failingActivation,
+      });
+
+      await expect(service.resumeSession('session-1')).rejects.toThrow();
+
+      expect(restores).toEqual([['session-1', EARLIER, { pausedAt: EARLIER, origin: origin ?? null }]]);
+    });
+  }
+
+  it('a resume that fails on a row that was not paused stores the pause as the server\'s', async () => {
+    const { service, restores } = setup(pausedRow(), { workerManager: failingActivation });
+
+    await expect(service.resumeSession('session-1', false)).rejects.toThrow();
+
+    expect(restores).toEqual([['session-1', null, { pausedAt: expect.any(String), origin: 'server' }]]);
+  });
+
+  /** A server-paused session in a real SQLite repository, and a person's pause to land on it. */
+  async function overSqlite(
+    run: (repository: SqliteSessionRepository, personPauses: () => Promise<unknown>) => Promise<void>,
+  ) {
+    const db = await initializeDatabase(':memory:');
+    try {
+      const repository = new SqliteSessionRepository(db);
+      await repository.save(
+        buildPersistedQuickSession({ id: 'session-1', serverPid: undefined, pausedAt: EARLIER, pausedOrigin: 'server' }),
+      );
+      // Bound before any test spies on it.
+      const write = repository.update.bind(repository);
+      await run(repository, () => write('session-1', { pause: { pausedAt: LATER, origin: 'user' } }));
+      const row = await repository.findById('session-1');
+      expect(row).toMatchObject({ pausedAt: LATER, pausedOrigin: 'user' });
+      expect(row?.serverPid).toBeUndefined();
+    } finally {
+      await db.destroy();
+    }
+  }
+
+  it('a resume that fails does not overwrite a pause made while it was failing', async () => {
+    await overSqlite(async (repository, personPauses) => {
+      const deps = {
+        ...createMockDeps({
+          workerManager: failingActivation,
+          getRepositoryEnvVars: mock(async () => {
+            await personPauses();
+            return {};
+          }),
+        }),
+        sessionRepository: repository,
+      };
+
+      await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toThrow();
+    });
+  });
+
+  it('a pause that lands just before the rollback writes is not overwritten', async () => {
+    await overSqlite(async (repository, personPauses) => {
+      // The person's pause is written after everything the rollback read, as its write starts,
+      // whichever of the two writing methods it uses.
+      const update = repository.update.bind(repository);
+      spyOn(repository, 'update').mockImplementation(async (...args) => {
+        await personPauses();
+        return update(...args);
+      });
+      const restorePause = repository.restorePause.bind(repository);
+      spyOn(repository, 'restorePause').mockImplementation(async (...args) => {
+        await personPauses();
+        return restorePause(...args);
+      });
+      const deps = { ...createMockDeps({ workerManager: failingActivation }), sessionRepository: repository };
+
+      await expect(new SessionPauseResumeService(deps).resumeSession('session-1')).rejects.toThrow();
+    });
+  });
+
+  it('the server resume resumes a session the server paused', async () => {
+    const { service, deps } = setup(pausedRow({ pausedAt: EARLIER, pausedOrigin: 'server' }));
+
+    expect(await service.resumeSessionPausedByServer('session-1')).not.toBeNull();
+    expect(deps.sessionRepository.save).toHaveBeenCalledTimes(1);
+  });
+
+  for (const [name, row] of [
+    ['a person', { pausedAt: EARLIER, pausedOrigin: 'user' }],
+    ['an agent', { pausedAt: EARLIER, pausedOrigin: 'agent' }],
+    ['nobody known', { pausedAt: EARLIER }],
+    ['no one, not being paused', {}],
+  ] as const) {
+    it(`the server resume leaves a session paused by ${name}`, async () => {
+      const { service, deps } = setup(pausedRow(row));
+
+      expect(await service.resumeSessionPausedByServer('session-1')).toBeNull();
+      expect(deps.sessionRepository.save).not.toHaveBeenCalled();
+      expect(deps.setSession).not.toHaveBeenCalled();
+    });
+  }
+
+  it('the server resume runs no resume command, which a person\'s resume of the same row runs', async () => {
+    const row = pausedRow({ pausedAt: EARLIER, pausedOrigin: 'server' });
+    const byServer = setup(row, { hasSessionHookCommand: mock(() => true) });
+    const byPerson = setup(row, { hasSessionHookCommand: mock(() => true) });
+
+    expect(await byServer.service.resumeSessionPausedByServer('session-1')).not.toBeNull();
+    expect(await byPerson.service.resumeSession('session-1')).not.toBeNull();
+
+    expect(byServer.deps.runSessionHookCommand).not.toHaveBeenCalled();
+    expect(byPerson.deps.runSessionHookCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it('the server resume does nothing while another operation holds the session', async () => {
+    const { service, deps } = setup(pausedRow({ pausedAt: EARLIER, pausedOrigin: 'server' }));
+    service.acquireLifecycleLock('session-1', 'conversion');
+
+    expect(await service.resumeSessionPausedByServer('session-1')).toBeNull();
+    expect(deps.sessionRepository.findById).not.toHaveBeenCalled();
+  });
+
+  it('marks a row with no pause time and no owner as paused by the server, and releases the lock', async () => {
+    const { service, updates } = setup(pausedRow());
+
+    expect(await service.markPausedByServer('session-1')).toBe(true);
+    expect(updates).toEqual([{ pause: { pausedAt: expect.any(String), origin: 'server' } }]);
+    expect(service.peekLifecycleLockHolder('session-1')).toBeUndefined();
+  });
+
+  for (const [name, row] of [
+    ['already paused', pausedRow({ pausedAt: EARLIER, pausedOrigin: 'user' })],
+    ['owned by a server', pausedRow({ serverPid: 4242 })],
+    ['orphaned', pausedRow({ recoveryState: 'orphaned' })],
+    ['gone', null],
+  ] as const) {
+    it(`does not mark a row that is ${name}`, async () => {
+      const { service, updates } = setup(row);
+
+      expect(await service.markPausedByServer('session-1')).toBe(false);
+      expect(updates).toEqual([]);
+    });
+  }
+
+  it('does not mark while a conversion holds the session, and does after', async () => {
+    const { service, updates } = setup(pausedRow());
+    service.acquireLifecycleLock('session-1', 'conversion');
+
+    expect(await service.markPausedByServer('session-1')).toBe(false);
+    expect(updates).toEqual([]);
+
+    service.releaseLifecycleLock('session-1');
+    expect(await service.markPausedByServer('session-1')).toBe(true);
+  });
+
+  it('does not mark a session that is in memory', async () => {
+    const { service, updates } = setup(pausedRow(), { getSession: () => buildInternalWorktreeSession() });
+
+    expect(await service.markPausedByServer('session-1')).toBe(false);
+    expect(updates).toEqual([]);
   });
 });

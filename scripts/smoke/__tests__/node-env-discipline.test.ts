@@ -47,6 +47,11 @@ import { discoverSmokeFiles, hasEntryPointGuard, readSmokeFile } from './smoke-e
  */
 export const NODE_ENV_SENSITIVE_SMOKES: readonly { basename: string; reason: string }[] = [
   {
+    basename: 'check-startup-question.ts',
+    reason:
+      "boots the real server child process, whose static-file-serving branch (gated on NODE_ENV==='production') requires a built public/index.html that does not exist on an unbuilt dev tree.",
+  },
+  {
     basename: 'check-artifact-sandbox-boundary.mjs',
     reason:
       "asserts the auth cookie's `secure` attribute via the real resolveAuthCookieSecure(serverConfig), and boots the real index.ts in-process, whose static-file-serving branch (gated on NODE_ENV==='production') requires a built public/index.html.",

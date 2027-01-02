@@ -7,6 +7,7 @@ import type { InboundEventNotification, NewInboundEventNotification } from '../.
 import type { ServiceParser } from './service-parser.js';
 import type { InboundEventHandler, EventTarget } from './handlers.js';
 import type { CICompletionChecker } from './ci-completion-checker.js';
+import { isInsiderWorkflowRunPayload } from './github-service-parser.js';
 
 const logger = createLogger('inbound-event-job');
 
@@ -117,9 +118,13 @@ export function createInboundEventJobHandler(deps: InboundEventJobDependencies) 
             return; // Suppress — wait for remaining workflows
           }
           // All workflows completed successfully — update summary
+          // Workflow names are free text: a run that is not an insider's gets the count.
+          const workflows = isInsiderWorkflowRunPayload(event.payload)
+            ? result.workflowNames.join(', ')
+            : result.workflowNames.length;
           event = {
             ...event,
-            summary: `All CI workflows passed (${result.workflowNames.join(', ')})`,
+            summary: `All CI workflows passed (${workflows})`,
           };
         }
         // result === null: fail-open, proceed with original event

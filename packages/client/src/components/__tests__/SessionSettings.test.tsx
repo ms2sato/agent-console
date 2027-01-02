@@ -9,6 +9,7 @@ import { createRootRoute, createRouter, createMemoryHistory, RouterProvider } fr
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { SessionSettings } from '../SessionSettings';
 import { WorktreeDeletionTasksContext, SessionStopTasksContext } from '../../contexts/root-contexts';
+import { SessionDataContext } from '../../contexts/root-contexts';
 import type { UseWorktreeDeletionTasksReturn } from '../../hooks/useWorktreeDeletionTasks';
 import type { UseSessionStopTasksReturn } from '../../hooks/useSessionStopTasks';
 import type { Session } from '@agent-console/shared';
@@ -93,11 +94,13 @@ async function renderWithRouterAndContext(
   // useWorktreeDeletionTasksContext() and requires a Provider ancestor.
   const rootRoute = createRootRoute({
     component: () => (
-      <WorktreeDeletionTasksContext.Provider value={deletionTasks}>
-        <SessionStopTasksContext.Provider value={sessionStopTasks}>
-          {ui}
-        </SessionStopTasksContext.Provider>
-      </WorktreeDeletionTasksContext.Provider>
+      <SessionDataContext.Provider value={{ sessions: [], wsInitialized: true, workerActivityStates: {} }}>
+        <WorktreeDeletionTasksContext.Provider value={deletionTasks}>
+          <SessionStopTasksContext.Provider value={sessionStopTasks}>
+            {ui}
+          </SessionStopTasksContext.Provider>
+        </WorktreeDeletionTasksContext.Provider>
+      </SessionDataContext.Provider>
     ),
   });
   const memoryHistory = createMemoryHistory({

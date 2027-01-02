@@ -87,6 +87,19 @@ export const NOTIFICATION_IDLE_GATE_DEFAULTS = {
   answerQuietMs: 30_000,
 } as const;
 
+/**
+ * When the Enter of a notice typed into an agent terminal is written: once visible output followed the
+ * text and nothing was printed for `quietMs`, never before `minMs`; after `noEchoMs` with no visible
+ * output, or `echoCapMs` after the first one, it is written anyway. Measured with Claude Code only.
+ * See docs/design/session-pause-resume.md, "Enter after the text has settled".
+ */
+export const NOTIFICATION_ENTER_DEFAULTS = {
+  minMs: 150,
+  quietMs: 300,
+  noEchoMs: 15_000,
+  echoCapMs: 10_000,
+} as const;
+
 /** The kinds stored while a session is paused, derived from {@link PAUSE_DISPOSITION}. */
 export const DEFERRABLE_NOTIFICATION_KINDS = (
   Object.keys(PAUSE_DISPOSITION) as PtyNotificationKind[]

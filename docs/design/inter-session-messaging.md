@@ -34,7 +34,7 @@ Session A                         Server                         Session B (Work
     │                               │    [inbound:message] ...      │
     │                               │ ─────────────────────────────>│
     │                               │                               │
-    │  { messageId, path }          │                               │ Agent reads file
+    │  { messageId, path, delivery }│                               │ Agent reads file
     │ <─────────────────────────────│                               │ at its own pace
     │                               │                               │
 ```
@@ -90,11 +90,11 @@ Sending is exposed as an MCP tool (`send_session_message`) rather than relying o
 
 - **Discoverability**: Agents see the tool in their tool list and understand messaging is available
 - **Correctness**: Server handles directory creation, atomic writes, file naming
-- **Synchronous notification**: Since the MCP tool runs inside the server process, it can deliver PTY notifications immediately after writing the file—no file watcher needed
+- **Synchronous notification**: Since the MCP tool runs inside the server process, it can attempt delivery right after writing the file and tell the sender the outcome—no file watcher needed
 
 ### Decision 6: PTY notification for receiving (signal only)
 
-When a message is sent, the server immediately sends a minimal notification to the targeted worker's PTY. The notification contains only metadata, not the message content.
+When a message is sent, the server sends a minimal notification to the targeted worker: at once when the worker can take it, otherwise later (see [Delivery status](#delivery-status)). The notification contains only metadata, not the message content.
 
 ```text
 [inbound:message] source=session from={senderSessionId} summary='Message from session {senderTitle}' path=/absolute/path/to/message.md intent=triage
@@ -143,6 +143,8 @@ The calling agent includes content expectations in the delegation prompt if need
 {
   messageId: string;         // File name of the created message
   path: string;              // Full path to the message file
+  delivery: 'delivered' | 'queued' | 'paused';  // See "Delivery status"
+  note?: string;             // Fixed sentence, present for 'queued' and 'paused'
 }
 
 // Output (error) — returned as MCP tool error with structured message
@@ -152,7 +154,62 @@ The calling agent includes content expectations in the delegation prompt if need
 // - Multiple workers: "Session {toSessionId} has multiple agent workers
 //     ({id1}, {id2}, ...). Specify toWorkerId explicitly.
 //     Use get_session_status to discover available workers."
+// - Notice neither taken nor stored: "The message was not delivered and is not stored for later (<reason>).
+//     The target was not told about it; sending it again is safe."
 ```
+
+#### Delivery status
+
+The sender learns whether the notice reached the target. A stored notice is a success, because it is delivered later; an error would make senders send it twice. The mapping from the delivery seam's result is `toDeliveryStatus` in `packages/server/src/lib/notification-delivery-status.ts`.
+
+| Value | Meaning | What the sender does |
+|---|---|---|
+| `delivered` | the target worker took it (terminal agent: the text is typed, the Enter follows) | nothing |
+| `queued` | stored; AgentConsole delivers it when the worker can take it | nothing |
+| `paused` | stored; delivered after someone resumes the session | `resume_session` if needed |
+
+`queued` and `paused` carry a fixed `note`:
+
+- `queued`: `Stored. AgentConsole delivers it when the worker can take it; do not send it again.`
+- `paused`: `Stored. The session is paused; it is delivered after someone resumes the session. Do not send it again.`
+
+| Target | Value |
+|---|---|
+| session paused, or being paused | `paused` |
+| worker held during a conversion or restart | `queued` |
+| the worker's deletion is running | `queued` |
+| terminal agent: ended, starting (no terminal yet, or its CLI not ready yet), busy, a person typing, or showing a question | `queued` |
+| terminal agent: an earlier notice still waits for its Enter | `queued` |
+| terminal agent: quiet | `delivered` |
+| embedded agent: waiting or asleep | `delivered` |
+| embedded agent: in the middle of a turn, or stopping | `queued` |
+| embedded agent: start failed | `queued` |
+
+A message for a worker whose deletion is running is stored and answered `queued`. It is dropped with the worker when the deletion finishes, and delivered if the deletion fails.
+
+While it is being deleted, a terminal agent has nothing more typed into it, except the Enter of a notice typed before. An embedded agent is handed nothing: the notice stays stored, and the worker refuses an activation while it is marked as deleted. A deletion that fails after the embedded agent's process was ended leaves the worker without one, so the delivery afterwards starts it again. A failure to end that process is only logged and does not fail the deletion.
+
+A notice that is neither taken nor stored makes the call an error, for both kinds of agent. Sending again is safe then, because the target was never told. The tool adds no wait of its own: it answers without waiting for the Enter.
+
+#### Surfaces
+
+One operation: the sender learns whether the notice reached the target.
+
+| Surface | Decision |
+|---|---|
+| MCP `send_session_message` | do: `delivery` and `note`, or an error |
+| MCP `resolve_todo`, `comment_todo` | not here: the caller's operation is the TODO; the notice is a side effect and is logged |
+| MCP `reply_to_inbound_webhook` | not here: it sends no notice to a worker |
+| timers, conditional wakeups, inbound webhooks, process output | not here: no caller waits for the answer |
+| message panel in the UI | not here: another path (Issue [#2577](https://github.com/ms2sato/agent-console/issues/2577)) |
+| REST | not here: no REST entry for messages between sessions |
+
+#### Known limits
+
+- `delivered` for an embedded-agent worker means the notice was written to its process. The notice stays stored until the process took it into a turn, and is written again if the process exits first (see [Busy embedded-agent worker](./session-pause-resume.md#busy-embedded-agent-worker)). (A worker in the middle of a turn answers `queued`.)
+- A conversion hold that ends without delivery (the terminal exits while held, the restart is aborted, or the session is paused) leaves the notice stored until the next restart of the worker or resume of the session, although the sender was told `queued`.
+- The answer describes the moment it is given. A `queued` message whose session is paused afterwards (or whose pause began while it was being recorded) waits for the resume like a `paused` one; in both cases it is stored and must not be sent again.
+- When the call is an error because the notice could not be stored, the message file that was written stays, but nobody is told about it. Sending again makes a second file, which is harmless.
 
 #### Worker resolution when `toWorkerId` is omitted
 
@@ -176,17 +233,17 @@ When `send_session_message` is called:
 4. Ensure directory exists: `~/.agent-console/messages/{sessionId}/{workerId}/`
 5. Write message to temp file in the same directory
 6. Atomic rename to final path: `{timestamp}-{senderSessionId}-{randomHex}.md`
-7. Deliver PTY notification to the target worker (synchronous, within the same MCP tool handler)
+7. Hand the notification to the delivery seam, which delivers it now or stores it for later
 8. Optionally broadcast via app WebSocket for UI notification
-9. Return message ID and path
+9. Return message ID, path and delivery status (an error if the notification was neither taken nor stored)
 
 ### Notification delivery
 
-Notification is delivered **synchronously** within the `send_session_message` MCP tool handler, immediately after the message file is written. The server has direct access to `SessionManager` and can write to the target worker's PTY.
+The `send_session_message` MCP tool handler hands the notification to `SessionManager.deliverWorkerNotification` right after the message file is written. The seam delivers it at once when the worker can take it, and otherwise stores it (see [Notification outbox](./session-pause-resume.md#notification-outbox)).
 
 No `fs.watch` or file watcher is required. The MCP tool handler is the sole mechanism for both file creation and notification delivery.
 
-If the target worker's PTY is not available at the time of sending (e.g., session is hibernated), the message file is still written. The agent can discover unread messages by listing its message directory when it resumes.
+If the target worker cannot take the notification at the time of sending (for example, the session is paused or the worker has no terminal), the notification is stored and delivered later, and the sender is told so. If it cannot be stored either, the call is an error; the message file has been written but the target is not told about it.
 
 ### Integration with inbound event system
 

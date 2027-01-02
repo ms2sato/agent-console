@@ -8,6 +8,7 @@ import userEvent from '@testing-library/user-event';
 import { renderWithRouter } from '../../../test/renderWithRouter';
 import { waitForAbsent } from '../../../test/waitForAbsent';
 import { SessionPage } from '../SessionPage';
+import { MANAGED_SESSION_DELETE_NOTICE } from '../ManagedSessionNotice';
 import { SessionStopTasksContext, SessionDataContext, WorktreeDeletionTasksContext } from '../../../contexts/root-contexts';
 import type { SessionDataContextValue } from '../../../contexts/root-contexts';
 import type { UseSessionStopTasksReturn, SessionStopTask } from '../../../hooks/useSessionStopTasks';
@@ -829,11 +830,11 @@ describe('SessionPage tab bar DOM structure (Issue #1608)', () => {
           await waitFor(() => expect(screen.getByRole('tab', { name: newName })).toBeTruthy());
 
           // The LAST scroll-into-view of the selected tab happened after edit mode ended.
+          // It comes from an effect, which may not have run when the input is gone.
           const viewerWrapper = wrapperOf('File Viewer');
-          const viewerCalls = calls.filter((c) => c.el === viewerWrapper);
-          expect(viewerCalls.length).toBeGreaterThan(0);
-          const last = viewerCalls[viewerCalls.length - 1];
-          expect(last.editing).toBe(false);
+          const viewerCalls = () => calls.filter((c) => c.el === viewerWrapper);
+          await waitFor(() => expect(viewerCalls().at(-1)?.editing).toBe(false));
+          const last = viewerCalls().at(-1)!;
           expect(last.options).toEqual(NEAREST);
           // And it is the very last scroll call of any element.
           expect(calls[calls.length - 1]).toBe(last);
@@ -1290,6 +1291,24 @@ describe('SessionPage orphaned session card (Issue #2295)', () => {
     });
     consoleLogSpy.mockRestore();
     consoleErrorSpy.mockRestore();
+  });
+
+  // NOTE: `managedByConfig` is injected by a mock factory here; the
+  // WebSocket/valibot parse path is not exercised (see packages/integration/src/).
+  it('says next to Delete Session that a managed session comes back, and says nothing otherwise', async () => {
+    routeFetch([], { status: 'inactive', recoveryState: 'orphaned', managedByConfig: true });
+    await act(async () => {
+      await renderSessionPage();
+    });
+    expect(await screen.findByText(MANAGED_SESSION_DELETE_NOTICE)).toBeTruthy();
+
+    cleanup();
+    routeFetch([], { status: 'inactive', recoveryState: 'orphaned' });
+    await act(async () => {
+      await renderSessionPage();
+    });
+    expect(await screen.findByRole('button', { name: 'Delete Session' })).toBeTruthy();
+    expect(screen.queryByText(MANAGED_SESSION_DELETE_NOTICE)).toBeNull();
   });
 
   it('explains what deleting the orphaned session removes and keeps', async () => {

@@ -21,6 +21,8 @@
  * predicate, not before.
  */
 
+import type { ConversationExistence } from './agents/conversation-existence.js';
+
 /**
  * The resolved startup decision for an agent worker's PTY activation.
  * - `continue` - resume the existing conversation (`-c`-style template).
@@ -29,6 +31,30 @@
  * - `fresh` - start fresh with no prompt delivery.
  */
 export type StartupIntent = 'continue' | 'deliver-initial-prompt' | 'fresh';
+
+/** Above this a shell reports that its command ended by a signal. */
+const MAX_OWN_EXIT_CODE = 128;
+
+/**
+ * Whether the end of an agent shows that nobody received the initial prompt it
+ * was typed, so that the next start has to deliver it again. A conversation that
+ * is merely not found is not enough: the terminal must also have ended on its own.
+ */
+export function isInitialPromptUnreceived(exit: {
+  /** The activation that ended typed the initial prompt. */
+  typedInitialPrompt: boolean;
+  existence: ConversationExistence;
+  exitCode: number;
+  signal: string | null;
+}): boolean {
+  return (
+    exit.typedInitialPrompt &&
+    exit.existence === 'absent' &&
+    exit.signal === null &&
+    exit.exitCode >= 0 &&
+    exit.exitCode <= MAX_OWN_EXIT_CODE
+  );
+}
 
 /**
  * Reserved value stored in `workers.sdk_session_id` to mark a terminal agent

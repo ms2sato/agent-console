@@ -4,17 +4,16 @@ import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
 import type { PersistedSession } from '../repositories/persisted-types.js';
 import type { SessionRepository } from '../repositories/index.js';
-import type { WorkerOutputFileManager } from '../lib/worker-output-file.js';
-import type { SessionDataPathResolver } from '../lib/session-data-path-resolver.js';
-import { InvalidSessionDataScopeError, resolveSessionScopePayload } from '../lib/session-data-path.js';
-import type { JobQueue } from '../jobs/index.js';
-import { JOB_TYPES } from '../jobs/index.js';
+import { InvalidSessionDataScopeError } from '../lib/session-data-path.js';
+import type { FolderChecker } from '../lib/folder-check.js';
 import { getConfigDir } from '../lib/config.js';
 import { isProcessAlive, processKill } from '../lib/process-utils.js';
 import { createLogger } from '../lib/logger.js';
 import { isErrnoException } from '../lib/type-guards.js';
 import { isMultiUserAuthMode, killAsUser, shouldElevateForUser } from './privilege-elevation.js';
 import { sweepOrphanProcesses } from './orphan-process-sweeper.js';
+import { withoutPid } from './session-converter-service.js';
+import { compareRunIdentity, type RunEnvironment, type RunIdentity, type RunWorld } from '../lib/run-identity.js';
 
 const logger = createLogger('session-initialization');
 
@@ -39,27 +38,49 @@ const SWEEP_ORPHAN_PROCESSES_TIMEOUT_MS = 20_000;
 /** Callback to check if a session is already loaded in memory. */
 type SessionInMemoryChecker = (id: string) => boolean;
 
-/** Callback to check if a filesystem path exists. */
-type PathExistsChecker = (path: string) => Promise<boolean>;
-
-/** Callback to resolve a SessionDataPathResolver for a persisted session. */
-type PersistedSessionPathResolverFactory = (persisted: PersistedSession) => SessionDataPathResolver;
-
 /** Callback to compute a session's base directory; throws `InvalidSessionDataScopeError` on invalid metadata. */
 type PersistedSessionBaseDirFactory = (persisted: PersistedSession) => string;
 
+/** Made once per start and passed to every step that reads a stored pid. */
+interface RunDecision {
+  world: RunWorld;
+  identity: RunIdentity | null;
+}
+
+/** Why a stored pid gets no signal; null when it may be signalled. */
+type SignalSkipReason = 'server-process' | 'started-after-server' | 'process-gone' | 'process-unreadable';
+
+interface SignalGuard {
+  check: (pid: number) => Promise<SignalSkipReason | null>;
+  /** Whether a skip is worth a log line. */
+  logSkips: boolean;
+}
+
+/** True when stored pids say nothing about processes in this run. */
+function storedPidsAreStale(world: RunWorld): boolean {
+  return world === 'different' || world === 'no-record';
+}
+
+/** `session` as saved by a start that does not resume it: paused by the server, holding no process ids. */
+function asPausedAtStart(session: PersistedSession): PersistedSession {
+  return {
+    ...session,
+    serverPid: null,
+    pausedAt: new Date().toISOString(),
+    pausedOrigin: 'server',
+    workers: session.workers.map(withoutPid),
+  };
+}
+
 interface SessionInitializationDeps {
   sessionRepository: SessionRepository;
-  pathExists: PathExistsChecker;
+  checkFolder: FolderChecker;
   isSessionInMemory: SessionInMemoryChecker;
-  workerOutputFileManager: WorkerOutputFileManager;
-  jobQueue: JobQueue | null;
   /**
-   * Handle the orphan-session cleanup enqueue and the row delete share a
-   * transaction on. Absent: the two writes run separately, as before.
+   * Handle the session saves of one step share a transaction on. Absent: each
+   * session is saved separately.
    */
   db?: Kysely<Database> | null;
-  getPathResolverForPersistedSession: PersistedSessionPathResolverFactory;
   /** Pure base-dir computation. Used by the orphan detector — throws on invalid metadata. */
   baseDirForPersistedSession: PersistedSessionBaseDirFactory;
   getServerPid: () => number;
@@ -81,6 +102,12 @@ interface SessionInitializationDeps {
    * spawning real elevated-shell subprocesses.
    */
   sweepOrphanProcessesImpl?: typeof sweepOrphanProcesses;
+  /**
+   * Run identity and process facts behind the stored-pid decisions. Absent:
+   * the identity counts as unknown (the unsupported-platform behaviour) and
+   * no run record is written. Production passes `createRunEnvironment()`.
+   */
+  runEnvironment?: RunEnvironment;
 }
 
 /**
@@ -108,18 +135,90 @@ export class SessionInitializationService {
    *      as `recoveryState='orphaned'`.
    *   2. Emit a one-time fragmentation report (informational only).
    *   3. Run the existing session initialization (kill dead-server workers,
-   *      remove sessions whose locationPath is gone, prepare auto-resume).
-   *   4. Clean up orphan processes from other dead servers.
+   *      pause sessions whose folder is not visible, prepare auto-resume).
+   *   4. Clean up after sessions whose owner server has ended since step 3.
+   *
+   * Steps 3 and 4 follow one decision about whether the stored pids belong to
+   * this run's world (see `run-identity.ts`); the run record is written after
+   * them.
    *
    * @returns Session IDs that were previously active and should be auto-resumed.
    *          Sessions with `recoveryState='orphaned'` are excluded.
    */
   async initialize(): Promise<string[]> {
+    const run = await this.decideRun();
     await this.detectOrphans();
     await this.fragmentationReport();
-    const autoResumeSessionIds = await this.initializeSessions();
-    await this.cleanupOrphanProcesses();
+    const autoResumeSessionIds = await this.initializeSessions(run);
+    await this.cleanupOrphanProcesses(run);
+    await this.deps.runEnvironment?.writeRecord(run.identity);
     return autoResumeSessionIds;
+  }
+
+  private async decideRun(): Promise<RunDecision> {
+    const environment = this.deps.runEnvironment;
+    if (!environment) return { world: 'unsupported', identity: null };
+    const identity = await environment.readCurrentIdentity();
+    const recorded = identity ? await environment.readRecordedIdentity() : null;
+    return { world: compareRunIdentity(identity, recorded), identity };
+  }
+
+  /** Guards for a signal to a stored pid. Not used when stored pids are stale: then nothing is signalled. */
+  private signalGuard(run: RunDecision): SignalGuard {
+    const serverPid = this.deps.getServerPid();
+    const environment = this.deps.runEnvironment;
+    if (run.world !== 'same' || !environment) {
+      return { check: async (pid) => (pid === serverPid ? 'server-process' : null), logSkips: false };
+    }
+    return {
+      logSkips: true,
+      check: async (pid) => {
+        if (pid === serverPid) return 'server-process';
+        // A signal sent to a thread id reaches the whole process.
+        const threadGroup = await environment.readThreadGroupId(pid);
+        if (threadGroup.kind !== 'value') return `process-${threadGroup.kind}`;
+        if (threadGroup.value === serverPid) return 'server-process';
+        const startedAt = await environment.readStartTime(pid);
+        if (startedAt.kind !== 'value') return `process-${startedAt.kind}`;
+        const serverStartedAt = await environment.readStartTime(serverPid);
+        if (serverStartedAt.kind !== 'value') return 'process-unreadable';
+        return startedAt.value > serverStartedAt.value ? 'started-after-server' : null;
+      },
+    };
+  }
+
+  /** Whether `serverPid` (not this server's own pid) is another running server. */
+  private async isAnotherLiveServer(run: RunDecision, serverPid: number): Promise<boolean> {
+    if (!isProcessAlive(serverPid)) return false;
+    if (run.world !== 'same' || !this.deps.runEnvironment) return true;
+    const threadGroup = await this.deps.runEnvironment.readThreadGroupId(serverPid);
+    // No /proc entry also describes a live process hidden by hidepid.
+    if (threadGroup.kind === 'gone') return isProcessAlive(serverPid);
+    // Unreadable: nothing is known, so the session stays with its recorded owner.
+    return !(threadGroup.kind === 'value' && threadGroup.value === this.deps.getServerPid());
+  }
+
+  private logIgnoredPids(run: RunDecision, sessions: PersistedSession[]): void {
+    if (!storedPidsAreStale(run.world)) return;
+    let ignoredServerPids = 0;
+    let ignoredWorkerPids = 0;
+    for (const session of sessions) {
+      if (this.deps.isSessionInMemory(session.id)) continue;
+      if (session.recoveryState === 'orphaned' || session.pausedAt) continue;
+      if (session.serverPid) ignoredServerPids++;
+      ignoredWorkerPids += session.workers.filter(
+        (worker) => worker.type !== 'git-diff' && worker.type !== 'file-viewer' && worker.pid !== null,
+      ).length;
+    }
+    if (ignoredServerPids === 0 && ignoredWorkerPids === 0) return;
+    logger.info(
+      {
+        ignoredServerPids,
+        ignoredWorkerPids,
+        reason: run.world === 'different' ? 'run-identity-changed' : 'no-run-record',
+      },
+      'Ignored stored process ids from another run',
+    );
   }
 
   /**
@@ -230,19 +329,23 @@ export class SessionInitializationService {
    * but pausedAt=null so it can be auto-resumed.
    * Sessions that were explicitly paused (pausedAt is set) remain paused.
    * Sessions owned by other live servers are left untouched.
-   * Sessions whose locationPath no longer exists are removed as orphans.
+   * When the stored pids are from another run's world, `serverPid` is ignored
+   * and no worker pid is signalled.
+   * A session whose folder check is not `ok` is saved as paused, never
+   * deleted: the folder may only be unavailable for the moment.
    *
    * @returns Session IDs that should be auto-resumed (were active before server died).
    */
-  private async initializeSessions(): Promise<string[]> {
+  private async initializeSessions(run: RunDecision): Promise<string[]> {
     const persistedSessions = await this.deps.sessionRepository.findAll();
+    this.logIgnoredPids(run, persistedSessions);
+    const stalePids = storedPidsAreStale(run.world);
     const currentServerPid = this.deps.getServerPid();
     const sessionsToSave: PersistedSession[] = [];
-    const orphanSessions: PersistedSession[] = [];
     const autoResumeSessionIds: string[] = [];
     let killedWorkerCount = 0;
     let sweptProcessCount = 0;
-    let pathNotFoundCount = 0;
+    let pausedAtStartCount = 0;
 
     for (const session of persistedSessions) {
       // Skip if already in memory (shouldn't happen, but safety check)
@@ -267,24 +370,31 @@ export class SessionInitializationService {
       // Keep it in persistence unchanged
       // Note: We must check serverPid !== currentServerPid to handle PID reuse by the OS.
       // If a previous server died and the OS reused its PID for this server, we should inherit the sessions.
-      if (session.serverPid && session.serverPid !== currentServerPid && isProcessAlive(session.serverPid)) {
+      if (
+        !stalePids &&
+        session.serverPid &&
+        session.serverPid !== currentServerPid &&
+        (await this.isAnotherLiveServer(run, session.serverPid))
+      ) {
+        logger.info(
+          { sessionId: session.id, serverPid: session.serverPid },
+          'Session belongs to another running server; leaving it untouched',
+        );
         sessionsToSave.push(session);
         continue;
       }
 
-      // serverPid is dead or missing - validate path before inheriting
-      // Validate that locationPath still exists before inheriting session
-      const pathExistsResult = await this.deps.pathExists(session.locationPath);
-      if (!pathExistsResult) {
-        logger.warn({ sessionId: session.id, locationPath: session.locationPath },
-          'Session path no longer exists, marking as orphan');
-        orphanSessions.push(session);
-        pathNotFoundCount++;
-        continue;
-      }
+      // serverPid is dead or missing: this server inherits the session.
+      const folder = await this.deps.checkFolder(session.locationPath);
 
       // Kill any orphan worker processes first
-      killedWorkerCount += await SessionInitializationService.killOrphanWorkers(session, this.deps.resolveSpawnUsername);
+      if (!stalePids) {
+        killedWorkerCount += await SessionInitializationService.killOrphanWorkers(
+          session,
+          this.deps.resolveSpawnUsername,
+          { signalGuard: this.signalGuard(run) },
+        );
+      }
 
       // Broader net: sweep any SESSION_ID-marked descendant processes that
       // were never tracked as a `worker.pid`. Runs unconditionally for
@@ -297,43 +407,27 @@ export class SessionInitializationService {
         { sweepImpl: this.deps.sweepOrphanProcessesImpl },
       );
 
+      if (folder.outcome !== 'ok') {
+        logger.warn(
+          { event: 'session_paused_at_start', sessionId: session.id, outcome: folder.outcome, code: folder.code },
+          'Session folder is not available; session saved as paused',
+        );
+        sessionsToSave.push(asPausedAtStart(session));
+        pausedAtStartCount++;
+        continue;
+      }
+
       // Save with serverPid=null but pausedAt=undefined to indicate auto-resume target
       const { pausedAt: _removed, ...sessionWithoutPausedAt } = session;
       sessionsToSave.push({
         ...sessionWithoutPausedAt,
         serverPid: null,
+        // Stale pids must not outlive this run's record: if the server stops
+        // before the resume stores new ones, the next start would read them as
+        // this world's. In the same world they stay, for a later signal.
+        ...(stalePids && { workers: session.workers.map(withoutPid) }),
       });
       autoResumeSessionIds.push(session.id);
-    }
-
-    // Delete orphan sessions (path no longer exists).
-    // Note: the "orphan" term here refers to sessions whose locationPath is
-    // gone — NOT the `recoveryState='orphaned'` lifecycle state (which is
-    // preserved above, not deleted).
-    for (const orphan of orphanSessions) {
-      // Output-file cleanup requires a valid scope. Skip silently when missing.
-      let resolver: SessionDataPathResolver | null = null;
-      try {
-        resolver = this.deps.getPathResolverForPersistedSession(orphan);
-      } catch {
-        resolver = null;
-      }
-      if (resolver) {
-        try {
-          await this.deps.workerOutputFileManager.deleteSessionOutputs(orphan.id, resolver);
-        } catch (error) {
-          logger.error({ sessionId: orphan.id, err: error }, 'Failed to delete worker output files for orphan session');
-        }
-      } else {
-        logger.warn({ sessionId: orphan.id }, 'No resolver for orphan session; skipping output-file cleanup');
-      }
-      // Delete from database
-      try {
-        await this.deps.sessionRepository.delete(orphan.id);
-        logger.info({ sessionId: orphan.id }, 'Removed orphan session with non-existent path');
-      } catch (error) {
-        logger.error({ sessionId: orphan.id, err: error }, 'Failed to delete orphan session from database');
-      }
     }
 
     // Save sessions individually (dead-server sessions prepared for auto-resume,
@@ -348,7 +442,7 @@ export class SessionInitializationService {
       autoResumeSessions: autoResumeSessionIds.length,
       killedWorkerProcesses: killedWorkerCount,
       sweptOrphanProcesses: sweptProcessCount,
-      removedOrphanSessions: pathNotFoundCount,
+      sessionsPausedAtStart: pausedAtStartCount,
       serverPid: currentServerPid,
     }, 'Initialized sessions from persistence');
 
@@ -357,10 +451,9 @@ export class SessionInitializationService {
 
   /**
    * Persist each of `sessions` via `save()` (upsert; no delete side effect),
-   * never via `saveAll()` -- see the call site's comment for why. Mirrors
-   * `deleteOrphanRow`'s db-presence branching: with an injected `db`, every
-   * save runs inside ONE transaction; without it, each session is saved
-   * separately (no shared executor).
+   * never via `saveAll()` -- see the call site in `initializeSessions` for why.
+   * With an injected `db`, every save runs inside ONE transaction; without it,
+   * each session is saved separately (no shared executor).
    */
   private async persistSessionsToSave(sessions: PersistedSession[]): Promise<void> {
     if (sessions.length === 0) return;
@@ -379,53 +472,23 @@ export class SessionInitializationService {
   }
 
   /**
-   * Delete an orphan session's row and schedule its output cleanup in ONE
-   * transaction (the same order everywhere a row delete and a cleanup enqueue
-   * are paired: a failed delete cannot leave a live row whose files are already
-   * scheduled for deletion). The transaction body is exactly the two statements;
-   * the queue is woken after commit because an enqueue on a transaction does not
-   * emit by itself. Without an injected `db` the two writes run separately
-   * (enqueue first) and a warning says so.
+   * Handle the sessions whose stored server is dead and that this server did
+   * not inherit: `initializeSessions` left them to a server that has ended
+   * since. Their workers are stopped and they are saved as paused. No row and
+   * no output file is ever deleted here.
+   * Orphaned and paused sessions are left as they are and their worker pids are
+   * never signalled; the same holds for every session when the stored pids are
+   * from another run's world. The marker sweep still runs for them.
    */
-  private async deleteOrphanRow(
-    jobQueue: JobQueue,
-    sessionId: string,
-    scope: { scope: 'quick' | 'repository'; slug: string | null } | null,
-  ): Promise<void> {
-    const { db, sessionRepository } = this.deps;
-    if (!scope) {
-      await sessionRepository.delete(sessionId);
-      return;
-    }
-    const payload = { sessionId, scope: scope.scope, slug: scope.slug };
-    if (!db) {
-      logger.warn(
-        { sessionId },
-        'No database handle injected; orphan session cleanup enqueue and row delete are not atomic',
-      );
-      await jobQueue.enqueue(JOB_TYPES.CLEANUP_SESSION_OUTPUTS, payload);
-      await sessionRepository.delete(sessionId);
-      return;
-    }
-    await db.transaction().execute(async (trx) => {
-      await jobQueue.enqueue(JOB_TYPES.CLEANUP_SESSION_OUTPUTS, payload, { executor: trx });
-      await sessionRepository.delete(sessionId, trx);
-    });
-    jobQueue.wake();
-  }
-
-  /**
-   * Kill orphan processes from previous server run and remove orphan sessions.
-   * Sessions that have been loaded into memory are preserved.
-   * Only sessions from OTHER dead servers are considered orphans.
-   */
-  private async cleanupOrphanProcesses(): Promise<void> {
+  private async cleanupOrphanProcesses(run: RunDecision): Promise<void> {
     const persistedSessions = await this.deps.sessionRepository.findAll();
     const currentServerPid = this.deps.getServerPid();
     let killedCount = 0;
     let sweptProcessCount = 0;
     let preservedCount = 0;
-    const orphanSessions: PersistedSession[] = [];
+    // Rows this start inherited, paused rows, and rows a normal shutdown cleared.
+    let withoutServerPidCount = 0;
+    const sessionsToPause: PersistedSession[] = [];
 
     for (const session of persistedSessions) {
       // Skip sessions that this server has inherited (already in memory)
@@ -435,7 +498,7 @@ export class SessionInitializationService {
       }
 
       if (!session.serverPid) {
-        logger.warn({ sessionId: session.id }, 'Session has no serverPid (legacy session), skipping cleanup');
+        withoutServerPidCount++;
         preservedCount++;
         continue;
       }
@@ -445,45 +508,46 @@ export class SessionInitializationService {
         continue;
       }
 
-      // This session's server is dead AND not inherited by this server - mark for removal
-      orphanSessions.push(session);
+      // Kept for manual deletion or resume, or (stale pids) a dead-looking serverPid proves nothing.
+      const keep = session.recoveryState === 'orphaned' || !!session.pausedAt || storedPidsAreStale(run.world);
 
-      // Kill all workers in this session (only PTY workers have pid)
-      killedCount += await SessionInitializationService.killOrphanWorkers(session, this.deps.resolveSpawnUsername);
+      if (keep) {
+        preservedCount++;
+      } else {
+        // Kill all workers in this session (only PTY workers have pid)
+        killedCount += await SessionInitializationService.killOrphanWorkers(
+          session,
+          this.deps.resolveSpawnUsername,
+          { signalGuard: this.signalGuard(run) },
+        );
+      }
 
       // Broader net: sweep any SESSION_ID-marked descendant processes that
       // were never tracked as a `worker.pid`. Runs unconditionally for
-      // every orphan session reaching this point.
+      // every session with a dead serverPid, kept or not.
       sweptProcessCount += await SessionInitializationService.sweepSessionProcesses(
         session,
         this.deps.resolveSpawnUsername,
         { sweepImpl: this.deps.sweepOrphanProcessesImpl },
       );
+
+      if (!keep) {
+        logger.warn(
+          { event: 'session_paused_at_start', sessionId: session.id, reason: 'owner_server_ended' },
+          'The server that owned this session ended during the start; session saved as paused',
+        );
+        sessionsToPause.push(asPausedAtStart(session));
+      }
     }
 
-    // Remove orphan sessions from persistence and delete output files
-    if (orphanSessions.length > 0) {
-      // Verify jobQueue is available for cleanup operations
-      if (!this.deps.jobQueue) {
-        throw new Error('JobQueue not available for orphan session cleanup. Ensure jobQueue is passed to SessionManager.create().');
-      }
-      for (const orphan of orphanSessions) {
-        // Delete the row and schedule output cleanup in one transaction; skip
-        // the job if scope is missing.
-        const scope = resolveSessionScopePayload(orphan);
-        if (!scope) {
-          logger.warn({ sessionId: orphan.id }, 'No valid scope for orphan session; skipping output cleanup');
-        }
-        await this.deleteOrphanRow(this.deps.jobQueue, orphan.id, scope);
-        logger.info({ sessionId: orphan.id }, 'Removed orphan session from persistence');
-      }
-    }
+    await this.persistSessionsToSave(sessionsToPause);
 
     logger.info({
       killedProcesses: killedCount,
       sweptOrphanProcesses: sweptProcessCount,
-      removedSessions: orphanSessions.length,
+      sessionsPausedAtStart: sessionsToPause.length,
       preservedSessions: preservedCount,
+      withoutServerPid: withoutServerPidCount,
       serverPid: currentServerPid,
     }, 'Orphan cleanup completed');
   }
@@ -503,7 +567,7 @@ export class SessionInitializationService {
   static async killOrphanWorkers(
     session: PersistedSession,
     resolveSpawnUsername: (createdBy?: string) => Promise<string>,
-    opts: { killAsUserImpl?: typeof killAsUser } = {},
+    opts: { killAsUserImpl?: typeof killAsUser; signalGuard?: SignalGuard } = {},
   ): Promise<number> {
     const killAsUserFn = opts.killAsUserImpl ?? killAsUser;
     let killedCount = 0;
@@ -527,6 +591,17 @@ export class SessionInitializationService {
       const pid = worker.pid;
 
       if (!isProcessAlive(pid)) continue;
+
+      const skipReason = (await opts.signalGuard?.check(pid)) ?? null;
+      if (skipReason) {
+        if (opts.signalGuard?.logSkips) {
+          logger.info(
+            { sessionId: session.id, workerId: worker.id, pid, reason: skipReason },
+            'Skipped signal to a stored pid',
+          );
+        }
+        continue;
+      }
 
       try {
         if (elevated) {

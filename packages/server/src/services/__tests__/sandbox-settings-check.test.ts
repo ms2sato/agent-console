@@ -143,7 +143,7 @@ describe('settings checks', () => {
   async function pausedSession(): Promise<string> {
     const session = await createSession();
     await ctx.sandboxSettingsCheck.settled();
-    await ctx.sessionManager.pauseSession(session.id);
+    await ctx.sessionManager.pauseSession(session.id, 'user');
     return session.id;
   }
 

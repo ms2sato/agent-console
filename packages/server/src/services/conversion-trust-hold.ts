@@ -32,7 +32,8 @@ import type {
 import type { TodoRepository } from '../repositories/todo-repository.js';
 import { CLAUDE_CODE_AGENT_ID } from './agent-manager.js';
 import { readAgentWorkerConfigDir } from './claude-config-dir.js';
-import { readLiveConversation } from './claude-live-session.js';
+import type { readLiveConversation } from './claude-live-session.js';
+import { readClaudeConversationRecord } from './agents/current-conversation.js';
 import { SENDER } from './conversion-message-queue.js';
 import type { InternalSession } from './internal-types.js';
 import type { PtySpawnRequest } from './user-mode.js';
@@ -62,7 +63,7 @@ const recordFailure = (reason: string): ReadFailure => (reason === TIMED_OUT ? '
 const unreadLine = (kind: ReadFailure) =>
   `The server could not check the terminal (${kind}). It checks again when the terminal shows new output.`;
 const todoBody = (account: string, failure: ReadFailure | null) =>
-  `This session now runs as ${account}. Its agent has not received the completion message yet, because the CLI in the terminal is waiting for an answer (for example, whether to trust this folder) or has exited. Open the terminal and answer it. Pressing Enter alone selects "No, exit". If you see a shell prompt instead of the agent, restart the worker. The message is delivered once the agent is running.` +
+  `This session now runs as ${account}. Its agent has not received the completion message yet, because the CLI in the terminal is waiting for an answer (for example, whether to trust this folder) or has exited. Open the terminal and answer it. Pressing Enter alone selects "No, exit". If the agent has ended, choose Restart Session in the session settings menu, then Continue (-c). If it ends again at once with "No conversation found", restart with New Session. The message is delivered once the agent is running.` +
   (failure === null ? '' : `\n${unreadLine(failure)}`);
 const todoIdPrefix = (sessionId: string, workerId: string) => `conversion-hold:${sessionId}:${workerId}:`;
 
@@ -289,9 +290,12 @@ export class ConversionTrustHolds {
    * that ended without delivery), or, as in {@link open}, when a shared account
    * owns the session and a conversion message is stored for it. A marked worker
    * the gate does not apply to is replayed what was stored.
-   * `mark` is what the restart got from {@link markRestarting}; it may be gone
-   * by now, also because a later restart was over first. The flush stands down
-   * only while another restart's mark is set.
+   * `mark` is what the restart got from {@link markRestarting}; it may be gone by
+   * now or go during one of this flush's awaits, because the worker or session was
+   * deleted or a later restart was over first. A later restart that installed its
+   * own worker leaves this flush nothing to do; one that failed after its kill
+   * leaves the session this worker without a terminal, and a hold opened for it
+   * ends at once. The flush stands down only while another restart's mark is set.
    */
   async flushRestartedWorker(
     sessionId: string,
@@ -307,6 +311,9 @@ export class ConversionTrustHolds {
     };
     // Only a mark that is still set is replayed.
     const markStillSet = () => (this.restarting.get(key) === mark ? mark : undefined);
+    // `restartAgentWorker` cannot reach the `superseded()` half today: nothing waits
+    // on I/O between the restart gate's release and this call. Kept, or the branch
+    // for a worker the gate does not apply to would `forget()` the later restart's mark.
     if (this.disposed || superseded()) return;
     try {
       const session = this.deps.getSession(sessionId);
@@ -594,7 +601,7 @@ export class ConversionTrustHolds {
         hold.configDir = result.dir;
       }
       if (hold.ended) return 'waiting';
-      const record = await (this.deps.readLive ?? readLiveConversation)({
+      const record = await (this.deps.readLive ?? readClaudeConversationRecord)({
         username,
         ptyPid,
         cwd: session.locationPath,

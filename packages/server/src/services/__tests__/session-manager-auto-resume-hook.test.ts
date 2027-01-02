@@ -133,7 +133,7 @@ describe('SessionManager auto-resume does not run the resume command', () => {
       worktreeId: 'feature-branch',
       agentId: 'claude-code',
     });
-    await manager.pauseSession(session.id);
+    await manager.pauseSession(session.id, 'user');
     executeHookCommand.mockClear();
 
     const outcome = await manager.resumeSession(session.id);

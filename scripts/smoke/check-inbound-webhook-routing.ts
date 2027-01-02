@@ -410,12 +410,12 @@ async function main(): Promise<void> {
     const { computeSessionDataBaseDir } = await import('../../packages/server/src/lib/session-data-path.ts');
     const { SessionDataPathResolver } = await import('../../packages/server/src/lib/session-data-path-resolver.ts');
     const { JOB_TYPES, JOB_STATUS } = await import('../../packages/shared/src/types/job.ts');
-    const { Database: BunDatabase } = await import('bun:sqlite');
+    const { openSmokeDatabase } = await import('./smoke-database.js');
     const dbPath = configModule.getDbPath();
 
     /** Run one read-only query against the disposable server's own SQLite file. */
     function queryOne<T>(sql: string, ...params: string[]): T | undefined {
-      const handle = new BunDatabase(dbPath, { readonly: true });
+      const handle = openSmokeDatabase(dbPath);
       try {
         return handle.query(sql).get(...params) as T | undefined;
       } finally {
@@ -456,7 +456,9 @@ async function main(): Promise<void> {
     const agentRes = await fetch(`${baseUrl}/api/agents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Smoke cat agent', commandTemplate: 'cat # {{prompt}}' }),
+      // The banner stands in for an agent's first screen, so the terminal takes the readiness fast path (over the
+      // byte floor, then the settle time). Plain `cat` prints almost nothing and would wait the longer quiet time.
+      body: JSON.stringify({ name: 'Smoke cat agent', commandTemplate: "yes 'smoke agent first screen' | head -n 200; cat # {{prompt}}" }),
     });
     if (agentRes.status !== 201) bail(`POST /api/agents failed (status ${agentRes.status}): ${await agentRes.text()}`);
     const { agent } = (await agentRes.json()) as { agent: { id: string } };
@@ -620,6 +622,18 @@ async function main(): Promise<void> {
       }
     };
     const tagCount = (text: string): number => text.split(TAG).length - 1;
+    /**
+     * The whole notification line of one delivery (its tag through its intent field), or '' until all of it is
+     * written, so an older notice in the same output cannot answer for it. Line breaks are removed first.
+     */
+    const noticeOf = (text: string, id: string): string => {
+      const flat = text.replace(/\r?\n/g, '');
+      const at = flat.indexOf(`delivery_id=${id} `);
+      if (at < 0) return '';
+      const start = flat.lastIndexOf(TAG, at);
+      const end = flat.indexOf('intent=triage', at);
+      return start < 0 || end < 0 ? '' : flat.slice(start, end + 'intent=triage'.length);
+    };
 
     // ===================================================================
     // (1) + (2) + (3): one accepted delivery to the live, embedded and paused targets.
@@ -821,16 +835,13 @@ async function main(): Promise<void> {
     const refusedRes = await post({ webhookId: refusedWebhookId, rawBody: JSON.stringify(REFUSED_BODY) });
     expect(refusedRes.status === 200, '(5) the signed POST with a refused file host is accepted (200)', `status=${refusedRes.status}`);
     const tagFoundL2 = await waitFor(
-      () => {
-        // The whole notification line (it ends with the intent field), not just its tag: the line is written in chunks.
-        const since = readSafe(outputPathL).slice(beforeL2.length).replace(/\r?\n/g, '');
-        return tagCount(since) >= 1 && since.includes('intent=triage');
-      },
+      () => noticeOf(readSafe(outputPathL).slice(beforeL2.length), refusedDeliveryId) !== '',
       45_000,
       "L's output file to contain the tag of the second delivery",
     );
     const elapsedMs = Date.now() - postedAt2;
     const newL2 = readSafe(outputPathL).slice(beforeL2.length);
+    const noticeL2 = noticeOf(newL2, refusedDeliveryId);
     // (i) positive control: the body was delivered, so a silent harness cannot pass the checks below.
     expect(tagFoundL2, `(5) POSITIVE CONTROL: L's output gained ${TAG} for the second delivery`, newL2.slice(-600));
     const resolverL = resolverFor(sessionL.id);
@@ -843,12 +854,12 @@ async function main(): Promise<void> {
     );
     // (ii) the counts.
     expect(
-      newL2.includes('attachments_fetched=0') && newL2.includes('attachments_skipped=1'),
+      noticeL2.includes('attachments_fetched=0') && noticeL2.includes('attachments_skipped=1'),
       "(5) L's notification carries attachments_fetched=0 and attachments_skipped=1",
       newL2.slice(-600),
     );
     expect(
-      newL2.replace(/\r?\n/g, '').includes(`body_path=${pathsL2.bodyPath} delivery_id=${refusedDeliveryId} attachments_fetched=0 attachments_skipped=1 intent=triage`),
+      noticeL2.includes(`body_path=${pathsL2.bodyPath} delivery_id=${refusedDeliveryId} attachments_fetched=0 attachments_skipped=1 intent=triage`),
       "(5) the count fields sit after body_path and delivery_id and before intent",
       newL2.slice(-600),
     );
@@ -1091,10 +1102,7 @@ async function main(): Promise<void> {
     const v2Res = await post({ webhookId: v2WebhookId, rawBody: JSON.stringify(V2_BODY) });
     expect(v2Res.status === 200, '(7a) the signed schema_version 2 POST is accepted (200)', `status=${v2Res.status}`);
     const tagFoundL3 = await waitFor(
-      () => {
-        const since = readSafe(outputPathL).slice(beforeL3.length).replace(/\r?\n/g, '');
-        return tagCount(since) >= 1 && since.includes('intent=triage');
-      },
+      () => noticeOf(readSafe(outputPathL).slice(beforeL3.length), v2DeliveryId) !== '',
       45_000,
       "L's output file to contain the tag of the version 2 delivery",
     );

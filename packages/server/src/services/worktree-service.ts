@@ -15,6 +15,7 @@ import {
   getDefaultBranch as gitGetDefaultBranch,
   refreshDefaultBranch as gitRefreshDefaultBranch,
   GitError,
+  GIT_UNSET_LOCATION_ENV,
   resolveGitDir,
   resolveSourceReadRef,
   exportRepoTreeAtRef,
@@ -49,8 +50,13 @@ import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
 import type { WorktreeRepository, WorktreeRecord } from '../repositories/worktree-repository.js';
 import { SqliteWorktreeRepository } from '../repositories/sqlite-worktree-repository.js';
+import { checkFolder, classifyFsError, isFolderMissing } from '../lib/folder-check.js';
+import type { WorktreeObstacle } from './bootstrap/managed-session-keeper.js';
 
 const logger = createLogger('worktree-service');
+
+/** What git exits with when it refuses or gives up (`die`). */
+const GIT_FATAL_EXIT_CODE = 128;
 
 /**
  * Actionable, user-facing message returned when the source repository has
@@ -189,6 +195,51 @@ async function findTemplatesDir(repoPath: string, orgRepo: string): Promise<Temp
   return null;
 }
 
+export type RecreateWorktreeResult =
+  | { outcome: 'created' | 'not-lost' | 'failed' }
+  | { outcome: 'obstacle'; obstacle: WorktreeObstacle };
+
+type GitRunner = (args: string[]) => Promise<RunAsUserResult>;
+
+interface WorktreeRegistration {
+  path: string;
+  /** Absent for a detached or bare entry. */
+  branch?: string;
+  locked: boolean;
+}
+
+function parseWorktreeRegistrations(porcelain: string): WorktreeRegistration[] {
+  const registrations: WorktreeRegistration[] = [];
+  for (const line of porcelain.split('\n')) {
+    const current = registrations.at(-1);
+    if (line.startsWith('worktree ')) registrations.push({ path: line.slice('worktree '.length), locked: false });
+    else if (current && line.startsWith('branch refs/heads/')) current.branch = line.slice('branch refs/heads/'.length);
+    else if (current && (line === 'locked' || line.startsWith('locked '))) current.locked = true;
+  }
+  return registrations;
+}
+
+/** Why the registration of a lost folder may not be removed and replaced by one on `branch`. */
+function registrationObstacle(own: WorktreeRegistration, branch: string): WorktreeObstacle | null {
+  if (own.locked) return 'worktree-locked';
+  return own.branch === branch ? null : 'path-taken';
+}
+
+/** Whether anything is at the path, a link that leads nowhere included. */
+async function entryAt(target: string): Promise<'present' | 'absent' | 'unknown'> {
+  try {
+    await fsPromises.lstat(target);
+    return 'present';
+  } catch (error) {
+    return classifyFsError(error).outcome === 'missing' ? 'absent' : 'unknown';
+  }
+}
+
+function assertGit(result: RunAsUserResult): void {
+  if (result.exitCode === 0 && !result.timedOut) return;
+  throw new GitError(`git worktree failed: exit code ${result.exitCode}`, result.exitCode, result.stderr);
+}
+
 /**
  * Sink for template file materialization. Production uses a sink that
  * routes writes through `runAsUser` when the worktree is user-owned so
@@ -323,7 +374,17 @@ async function copyTemplateFiles(
  * `createWorktree` tell it apart from later failures (record save, template
  * copy) so the permission hint is attached only where it can be true.
  */
-class WorktreeAddGitError extends GitError {}
+class WorktreeAddGitError extends GitError {
+  constructor(
+    message: string,
+    exitCode: number,
+    stderr: string,
+    /** The add was stopped by its time limit: the folder may be partly checked out. */
+    readonly timedOut: boolean,
+  ) {
+    super(message, exitCode, stderr);
+  }
+}
 
 /**
  * Extract user-facing error message from a git or generic error.
@@ -687,39 +748,12 @@ export class WorktreeService {
         'Worktree created',
       );
 
-      // Copy template files. When the worktree is user-owned (elevated
-      // branch), template files must also be materialized as the
-      // requesting user so the ownership of the entire worktree subtree is
-      // consistent. The sink wraps `runAsUser` for that case; the
-      // non-elevated branch uses direct fs writes (server-owned worktree
-      // matches server-owned templates).
-      const templates = await findTemplatesDir(repoPath, orgRepo);
-      let copiedFiles: string[] = [];
-
-      if (templates) {
-        try {
-          const repoName = orgRepo.includes('/') ? orgRepo.split('/')[1] : orgRepo;
-          const sink = willElevate
-            ? this.makeUserOwnedTemplateSink(requestUsername!)
-            : directFsSink;
-          copiedFiles = await copyTemplateFiles(
-            templates.dir,
-            worktreePath,
-            {
-              worktreeNum: newIndex,
-              branch,
-              repo: repoName,
-              worktreePath,
-            },
-            sink,
-          );
-          if (copiedFiles.length > 0) {
-            logger.info({ copiedFiles }, 'Template files copied');
-          }
-        } finally {
-          await templates.cleanup();
-        }
-      }
+      const copiedFiles = await this.copyTemplates(
+        repoPath,
+        orgRepo,
+        { worktreePath, branch, worktreeNum: newIndex },
+        willElevate ? requestUsername! : null,
+      );
 
       return { worktreePath, index: newIndex, copiedFiles };
     } catch (error) {
@@ -742,6 +776,161 @@ export class WorktreeService {
   }
 
   /**
+   * Copy the repository's template files into a worktree: the step a creation
+   * runs, also run for a worktree added again. When the worktree is user-owned
+   * (`requestUsername`), the files are written as that user, so the ownership of
+   * the whole subtree is consistent.
+   */
+  async copyTemplates(
+    repoPath: string,
+    orgRepo: string,
+    target: { worktreePath: string; branch: string; worktreeNum: number },
+    requestUsername: string | null,
+  ): Promise<string[]> {
+    const templates = await findTemplatesDir(repoPath, orgRepo);
+    if (!templates) return [];
+    try {
+      const repoName = orgRepo.includes('/') ? orgRepo.split('/')[1] : orgRepo;
+      const sink = requestUsername !== null ? this.makeUserOwnedTemplateSink(requestUsername) : directFsSink;
+      const copiedFiles = await copyTemplateFiles(
+        templates.dir,
+        target.worktreePath,
+        { ...target, repo: repoName },
+        sink,
+      );
+      if (copiedFiles.length > 0) {
+        logger.info({ copiedFiles }, 'Template files copied');
+      }
+      return copiedFiles;
+    } finally {
+      await templates.cleanup();
+    }
+  }
+
+  /**
+   * Why `git worktree add <worktreePath> <branch>` could not bring a lost folder
+   * back, or null. Reads only.
+   *
+   * @throws when git cannot be asked
+   */
+  async findLostWorktreeObstacle(
+    repoPath: string,
+    worktreePath: string,
+    branch: string,
+    requestUsername: string | null,
+  ): Promise<WorktreeObstacle | null> {
+    if ((await entryAt(worktreePath)) === 'present') return 'path-taken';
+    const run = await this.gitRunner(repoPath, requestUsername);
+    if (branch === '') return 'branch-gone';
+    const ref = await run(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+    if (ref.exitCode === 1 && !ref.timedOut) return 'branch-gone';
+    assertGit(ref);
+    const { own, others } = await this.worktreeRegistrations(run, worktreePath);
+    if (others.some((registration) => registration.branch === branch)) return 'branch-in-use';
+    return own ? registrationObstacle(own, branch) : null;
+  }
+
+  /**
+   * Add a lost worktree again at its path on its branch, as `requestUsername`.
+   * git keeps the lost folder registered, so the add goes over that registration
+   * with a single `-f`, which deletes no file. Nothing is removed or pruned.
+   * `-f` also lets git add a branch that is checked out elsewhere, so the
+   * registrations read right before the add are the only guard against that.
+   *
+   * `not-lost`: nothing was done, because the folder is there or can no longer be
+   * told to be missing.
+   */
+  async recreateLostWorktree(
+    repoPath: string,
+    worktreePath: string,
+    branch: string,
+    requestUsername: string | null,
+  ): Promise<RecreateWorktreeResult> {
+    const run = await this.gitRunner(repoPath, requestUsername);
+    // The last look at the folder.
+    const stillLost =
+      (await isFolderMissing(checkFolder, worktreePath)) &&
+      (await checkFolder(repoPath)).outcome === 'ok' &&
+      (await entryAt(worktreePath)) === 'absent';
+    if (!stillLost) return { outcome: 'not-lost' };
+
+    const { own, others } = await this.worktreeRegistrations(run, worktreePath);
+    if (others.some((registration) => registration.branch === branch)) {
+      return { outcome: 'obstacle', obstacle: 'branch-in-use' };
+    }
+    const obstacle = own ? registrationObstacle(own, branch) : null;
+    if (obstacle) return { outcome: 'obstacle', obstacle };
+
+    try {
+      await this.invokeGitWorktreeAdd({
+        repoPath,
+        worktreePath,
+        branch,
+        requestUsername,
+        overMissingRegistration: own !== undefined,
+      });
+    } catch (error) {
+      return this.afterFailedAdd(run, worktreePath, branch, error);
+    }
+    return { outcome: 'created' };
+  }
+
+  /**
+   * A failed add may still have checked the folder out (a failing checkout hook),
+   * which counts as created. git's own fatal status does not: it is also how git
+   * refuses a folder that came back, whose files no set-up may be run over. Nor
+   * does an add stopped by its time limit, whatever the folder looks like.
+   */
+  private async afterFailedAdd(
+    run: GitRunner,
+    worktreePath: string,
+    branch: string,
+    error: unknown,
+  ): Promise<RecreateWorktreeResult> {
+    logger.warn({ worktreePath, err: error }, 'git worktree add failed');
+    if (error instanceof WorktreeAddGitError && (error.timedOut || error.exitCode === GIT_FATAL_EXIT_CODE)) {
+      return { outcome: 'failed' };
+    }
+    const { own } = await this.worktreeRegistrations(run, worktreePath);
+    const checkedOut =
+      own !== undefined && !registrationObstacle(own, branch) && (await checkFolder(worktreePath)).outcome === 'ok';
+    return { outcome: checkedOut ? 'created' : 'failed' };
+  }
+
+  private async gitRunner(repoPath: string, requestUsername: string | null): Promise<GitRunner> {
+    const username = shouldElevateForUser(requestUsername) ? requestUsername : null;
+    if (username !== null) await this.bootstrapSafeDirectoryForUser(username, repoPath);
+    return (args) =>
+      this._runAsUser({
+        username,
+        command: ['git', ...args].map(shellEscape).join(' '),
+        cwd: repoPath,
+        env: GIT_UNSET_LOCATION_ENV,
+        timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,
+      });
+  }
+
+  /** What git has registered: at `worktreePath`, and elsewhere. */
+  private async worktreeRegistrations(
+    run: GitRunner,
+    worktreePath: string,
+  ): Promise<{ own?: WorktreeRegistration; others: WorktreeRegistration[] }> {
+    const listed = await run(['worktree', 'list', '--porcelain']);
+    assertGit(listed);
+    // The folder may be gone, so the path is compared through its parent.
+    const resolve = async (target: string) =>
+      path.join(await canonicalPath(path.dirname(target)), path.basename(target));
+    const wanted = await resolve(worktreePath);
+    let own: WorktreeRegistration | undefined;
+    const others: WorktreeRegistration[] = [];
+    for (const registration of parseWorktreeRegistrations(listed.stdout)) {
+      if ((await resolve(registration.path)) === wanted) own = registration;
+      else others.push(registration);
+    }
+    return { own, others };
+  }
+
+  /**
    * Invoke `git worktree add` via `runAsUser`. When `requestUsername` is null
    * or in `AUTH_MODE=none`, `runAsUser` bypasses elevation and runs the
    * command as the server user (the same effective behaviour as the prior
@@ -759,6 +948,8 @@ export class WorktreeService {
     repoPath: string;
     baseBranch?: string;
     requestUsername: string | null;
+    /** Only for adding a lost worktree again: one `-f`, over the registration of its missing folder. */
+    overMissingRegistration?: boolean;
   }): Promise<void> {
     // Build the git invocation as a shell command. Every interpolated value
     // is shell-escaped — branch names and worktree paths originate from
@@ -766,6 +957,7 @@ export class WorktreeService {
     // `shellEscape` keeps the contract uniform (no value reaches sh -c
     // unquoted).
     const args = ['git', 'worktree', 'add'];
+    if (opts.overMissingRegistration) args.push('-f');
     if (opts.baseBranch !== undefined) {
       args.push('-b', opts.branch, opts.worktreePath, opts.baseBranch);
     } else {
@@ -777,13 +969,14 @@ export class WorktreeService {
       username: opts.requestUsername,
       command,
       cwd: opts.repoPath,
+      env: GIT_UNSET_LOCATION_ENV,
       timeoutMs: WORKTREE_ADD_TIMEOUT_MS,
     });
 
     if (result.timedOut || result.exitCode !== 0) {
       const stderr = result.stderr.trim();
       const detail = stderr || `exit code ${result.exitCode}`;
-      throw new WorktreeAddGitError(`git worktree failed: ${detail}`, result.exitCode, stderr);
+      throw new WorktreeAddGitError(`git worktree failed: ${detail}`, result.exitCode, stderr, result.timedOut);
     }
   }
 

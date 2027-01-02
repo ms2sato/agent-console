@@ -385,6 +385,7 @@ async function runNonElevated(): Promise<number> {
     app.route(
       '',
       createMcpApp({
+        isManagedSession: () => false,
         sessionManager: ctx.sessionManager,
         repositoryManager: ctx.repositoryManager,
         agentManager: ctx.agentManager,
@@ -974,6 +975,7 @@ async function runElevatedArm(targetUsername: string): Promise<number> {
     app.route(
       '',
       createMcpApp({
+        isManagedSession: () => false,
         sessionManager: ctx.sessionManager,
         repositoryManager: ctx.repositoryManager,
         agentManager: ctx.agentManager,

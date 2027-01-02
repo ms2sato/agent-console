@@ -44,7 +44,8 @@ import {
   type ConversationTip,
 } from './claude-conversation-tip.js';
 import { ConversionManifestStore, type CopyRecord, type CopySide } from './conversion-manifest.js';
-import { readLiveConversation, type LiveConversation, type LiveRecord } from './claude-live-session.js';
+import type { LiveConversation, LiveRecord } from './claude-live-session.js';
+import { readClaudeConversationRecord } from './agents/current-conversation.js';
 import type { ConfigDirResult } from './claude-config-dir.js';
 import {
   SDK_SESSION_PROBE_ARG,
@@ -390,7 +391,7 @@ export class ConversationCarryOver {
     ptyPid: number,
     input: { username: string; cwd: string },
   ): Promise<LiveConversation> {
-    return readLiveConversation({
+    return readClaudeConversationRecord({
       configDir,
       username: input.username,
       ptyPid,

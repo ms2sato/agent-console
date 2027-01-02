@@ -434,7 +434,7 @@ The server never reads the agent's reply: `ready` is decided only as above.
 - An embedded agent with other messages queued ahead of the request is marked ready by the turn on one of them, before the request is handled.
 - The completion message of a successful conversion goes to the recipient chosen at conversion time. An embedded agent worker added between preparing and converting receives it, not the worker that was asked to prepare.
 - In every case the wakeup and process counts still gate `ready`, and the conversion still refuses while either exists.
-- A terminal agent that answers a question during preparing and then prints less than the detector's window (about 500 characters) is still read as `asking`, so the session stays not ready until there is more output; "Ask the agent again" gets it going, because the reminder and the reply to it add output.
+- A terminal agent that answers a question during preparing and leaves the question's rows within the last rows of its screen is still read as `asking`, so the session stays not ready until there is more output; "Ask the agent again" gets it going, because the reminder and the reply to it add output.
 
 ### Sequence
 
@@ -448,7 +448,7 @@ The conversion verifies first and commits second: nothing about the session chan
 6. After commit: delete the old artifact files, cancel the session's conditional wakeups (queried at this point; the response reports the set actually cancelled), and queue the [completion message](#messages-to-the-agent) while the session is still paused.
 7. Resume as the shared account, which delivers what was queued. Once the conversion stands, the copy's staging directories and its manifest are removed.
 
-**A failure before the commit** changes no row, with one exception. When the conversations had already been carried over, each worker whose carried conversation id differs from its stored one gets the carried id, before the session is resumed, so that the previous owner resumes the conversation they were in when the session was paused (the invariant under **Resume failure** below holds here too). Only that column is written, and a worker's row only while the previous owner still owns the session and the row still holds the id that was read after the pause, so an id written since is not overwritten. The workers are written in one transaction: all of them or none. A worker marked to start a new conversation keeps its stored id. A failed write is logged as an error and changes neither the resume nor what the request answers; one that outlasts its bound may still commit afterwards, under the same conditions. A failure before the carry-over returns, including one inside it, writes nothing: see [Known limits](#which-conversation). What this conversion wrote is removed: the copied conversation files, the artifact copies it made, and the `safe.directory` entry if it added it (an entry that was already there stays; the command that adds it reports whether it did). The session is resumed as the previous owner and the request fails with the reason. There is no outcome value: `rolled-back` means that ownership was changed and reverted.
+**A failure before the commit** changes no row, with one exception. Once the session is paused, each worker whose carried conversation id, or else the id read from its running CLI, differs from its stored one gets that id, before the session is resumed, so that the previous owner resumes the conversation they were in when the session was paused (the invariant under **Resume failure** below holds here too). Only that column is written, and a worker's row only while the previous owner still owns the session and the row still holds the id that was read before the pause, so an id written since is not overwritten. The workers are written in one transaction: all of them or none. A worker nothing was carried or read for keeps its stored id, and what was only read never replaces the mark to start a new conversation. A failed write is logged as a warning and changes neither the resume nor what the request answers; one that outlasts its bound may still commit afterwards, under the same conditions. A failure before the pause writes nothing: see [Known limits](#which-conversation). What this conversion wrote is removed: the copied conversation files, the artifact copies it made, and the `safe.directory` entry if it added it (an entry that was already there stays; the command that adds it reports whether it did). The session is resumed as the previous owner and the request fails with the reason. There is no outcome value: `rolled-back` means that ownership was changed and reverted.
 
 #### Failures that leave the ownership unchanged
 
@@ -504,6 +504,21 @@ For a terminal agent the stored id is not necessarily the current one. A missing
 
 When steps 2 and 3 run again after the pause was requested, a transcript whose first entry is later than that request is ignored: it is neither a successor nor an unexplained one. It comes from the shutdown itself (a session-end hook that runs `claude` writes one, with no `subprocess` record).
 
+**The same record outside a conversion.** A pause and a continuing restart read it too, through the same module (`services/agents/current-conversation.ts`), for the built-in Claude Code agent only and with their own 5 s bound:
+
+| Trigger | Asked | Stored id |
+|---|---|---|
+| Ownership conversion, before the pause | each running terminal CLI, any agent resumed by id | carried, as above |
+| Pause (MCP, UI) | before the stop, each agent worker with a terminal | the current one if known |
+| Pause inside an ownership conversion | not asked, the conversion reads by itself | if the conversion fails after it, the one carried or read |
+| Restart that continues the conversation | before the stop | the current one if known |
+| Restart to a new conversation or another agent | no | as that restart sets it |
+| Server shutdown, start, resume | no | the stored one |
+
+Known limit: when the CLI ends by itself between the question and the answer, nothing is written.
+
+A custom agent keeps the stored id outside a conversion. Server shutdown asks nothing: a service restart stops the CLI at the same moment, and the shutdown must not wait.
+
 **Read again right before the pause.** The records of all running CLIs are read a second time as the last step before the pause is requested: all of them first, then the pause, with nothing else in between. The conversion is refused, with nothing paused, when a conversation was switched, a record is gone or no longer matches its process (its id, its start time or its cwd), a dialog is open, a record cannot be read, or a worker that had no record has one now. The server logs how long this read took.
 
 **Started while the conversion was starting.** After the pause and before anything is copied, the previous owner's project directory is listed once. A top-level transcript whose first entry is later than the moment the running CLIs' records were about to be read (also the moment used when no record is accepted), and not later than the moment the pause was requested, ends the conversion with a request to retry, unless it is a conversation being carried or a `subprocess` child. The first entry is used rather than the modification time, so a conversation that already existed and is still being written does not count. A conversation started after the pause was requested comes from the shutdown itself (a `/clear` needs a running CLI) and is ignored here. All these times come from the host's system clock, which the CLI and the server share.
@@ -522,34 +537,51 @@ When steps 2 and 3 run again after the pause was requested, a transcript whose f
 - The per-project auto-memory is not carried.
 - A conversation that someone else starts in the same directory while the conversion is starting (a manually launched `claude`) refuses the conversion once; the retry succeeds.
 - A `/clear` or `/resume` typed after the second read of the running CLI's record and before the process stops is not seen.
+- Known limit: a conversion can be refused ("may have moved and cannot be identified") when one agent worker of the session left a conversation with `/clear` and another agent worker in the same folder has no readable record of its own (its CLI has ended, or it has not taken a turn since its start or its own `/clear`) and has been silent since before the left conversation's last entry. Nothing is lost. If that other worker's CLI is running, send it one message; if it has ended, restart it and send it one message. Then convert again.
 - The CLI's record is an undocumented file and reading it needs `/proc`. Without it (another shape, no `/proc`) steps 2 and 3 decide, and a conversation switched with `/resume` to an earlier one then carries the recorded conversation.
 - An embedded claude-sdk worker converted between a `/clear` and its next turn carries the conversation from before the `/clear`, because the new id is reported with the next turn.
 - A queued message whose delivery fails or takes too long is withdrawn, logged as an error and not retried: the agent may continue without being told that its account changed. The outcome of the conversion stays what it was.
 - Storing and withdrawing a queued message are each bounded. When a bound expires, the write may still finish after the session has resumed, so a completion message may still arrive after a conversion was rolled back.
 - The shared account's `safe.directory` entry stays after a rollback that follows the commit (a resume failure); only a failure before the commit removes it.
 - Writes to an account's global git config take turns within one server process only. Where two server processes use the same shared account for the same worktree path, a conversion that fails in one removes the `safe.directory` entry it added, which the other may be relying on.
-- A conversion that fails before the carry-over returns (a copy or look-up failure, or a refusal after the pause) leaves the stored conversation id as it was. After a `/clear` or `/resume` the stored id had not followed, the resume as the previous owner opens the earlier conversation, as an ordinary pause and resume does.
+- A conversion that fails before the pause (a look-up failure or a refusal) leaves the stored conversation id as it was. A failure after the pause stores, before the resume, the id that was carried, else the one read from the running CLI, so after a `/clear` or `/resume` the resume as the previous owner opens that conversation. A worker nothing was read or carried for keeps its stored id, and what was only read never replaces the fresh-start marker.
 - A conflict met after the pause, when the previous owner no longer owns the session, carries no `runningAsPreviousOwner`, so the dialog says "Nothing was changed by this request. Check the session and try again." This is reachable only when the ownership changes outside the session's lifecycle lock.
 - After a crash between the commit and the end of the conversion, the staging directory and the manifest remain indefinitely and are harmless: no live file is removed because of them. Removing them with a sweep at startup is left to a later change.
-- The folder-trust dialog is the person's to answer: the completion message is held until the CLI has started the conversation (see [Holding the completion message](#holding-the-completion-message)). The server never records trust on anyone's behalf.
+- The trust dialog is the person's to answer: the completion message is held until the CLI has started the conversation (see [Holding the completion message](#holding-the-completion-message)). The server never records trust on anyone's behalf.
 
-**The folder-trust dialog, measured** (the basis of [Holding the completion message](#holding-the-completion-message)) with Claude Code 2.1.346 on Linux by `scripts/smoke/probe-claude-folder-trust.ts` (stub model, isolated config directory, the server's own spawn path and activity detector). Every row is measured.
+**The trust dialog, measured** (the basis of [Holding the completion message](#holding-the-completion-message)) with Claude Code 2.1.358 on Linux by `scripts/smoke/probe-claude-folder-trust.ts` (stub model, isolated config directory, the server's own spawn path and activity detector). Every row is measured.
+
+The CLI has two dialogs, both with "No, exit" preselected:
+
+- "Trust this folder?", answered yes with "Yes, I trust this folder". It names the folder.
+- "Trust this repository?", answered yes with "Yes, I trust this repository". It names the main repository, then the worktree it was "Opened from".
+
+Which one appears (measured with 2.1.358):
+
+| Started in | Trust recorded | Dialog |
+|---|---|---|
+| a new folder | none | folder |
+| a git repository that is not a worktree | none | folder |
+| a git worktree | none, or only on the worktree's parent or grandparent, or on the main repository's parent | repository |
+| a git worktree | on the worktree, or on its main repository | no dialog |
+
+The repository dialog therefore appears for any untrusted worktree, not only for one with trust on its parent.
 
 | # | Question | Measured |
 |---|---|---|
 | M1 | `--resume` in an untrusted folder, dialog shown: is there a `sessions/<pid>.json`? | No (polled for 10 s), so there is no `status` or `waitingFor`. Only a `<pid>.<hash>.key` file is there. The conversion's record reader answers `none`. In the trusted folder the same `--resume` writes a record with `status: "idle"` |
-| M2 | After answering yes | The record appears after the Enter without a `status` and then has `status: "idle"` (timings observed, not asserted: about 80 to 170 ms for the record, 190 to 340 ms for the status). The activity detector reports `idle` from the spawn on and changes state at no point, so its `idle` does not tell that the dialog was answered. The CLI then shows the carried conversation |
+| M2 | After answering yes | The record appears after the Enter without a `status` and then has `status: "idle"` (timings observed, not asserted, with 2.1.358: about 30 to 75 ms for the record, 85 to 220 ms for the status). The activity detector reports `asking` while the dialog is shown and `idle` from the Enter that answers it (`check-startup-question.ts`, 2.1.358, both dialogs); that `idle` says only that a key was pressed, not that the CLI has started. The CLI then shows the carried conversation |
 | M3 | Trust on an ancestor, plain directory | Trust on the parent or the grandparent covers the child: no dialog |
 | M3 | Trust on an ancestor, git worktree | An ancestor of the worktree does not count (parent and grandparent: dialog), nor does the parent of the main repository. Trust on the worktree path or on the **main repository** counts. Answering yes in a worktree records the main repository, not the worktree |
-| M4 | Detector state while the dialog is shown | `idle`, never `asking`. `waitForWorkerReady` does not resolve early either: the dialog is about 1.6 KB of output, under the 2048-byte floor, so it resolves at the 60 s cap with the dialog still shown |
+| M4 | Detector state while the dialog is shown | `asking`, 250 to 276 ms after the option text is received, for the folder and the repository dialog (`check-startup-question.ts`, 2.1.358, five runs; see [Start-up question](session-pause-resume.md#start-up-question)). A notice sent then was not typed for 15 s and the CLI was still asking. `waitForWorkerReady` does resolve, long before its cap, with the dialog still shown: the dialog is 1273 bytes of output (measured 2026-12-27), over the 1024-byte floor. Readiness therefore says nothing about the dialog; the record does |
 | M5 | Trust recorded for a symlinked path | Recorded for the link path: the dialog is shown, started through the link or through the physical path. Recorded for the physical path: no dialog either way |
-| M6 | Answering no (Enter on "No, exit", or Esc) | The CLI exits, the PTY and its shell stay, no record and no trust are written. The detector says `idle` (observed, not asserted) |
+| M6 | Answering no (Enter on "No, exit", or Esc) | The CLI exits and the terminal ends with it (the shell exits after the agent's command), no record and no trust are written. A notice that waited is not typed anywhere: it stays stored and is delivered after the next activation (`check-startup-question.ts`) |
 
 Not measured: a plain directory inside a git repository, a bare repository, macOS, and text typed into the dialog. The probe waits 1.5 s before answering: in one run without the wait, the answer produced no record (the cause was not confirmed).
 
 ### Holding the completion message
 
-When the shared account has not trusted the repository, the CLI shows the folder-trust dialog on `--resume` with "No, exit" preselected. A message typed with Enter would exit the CLI. The server therefore types the completion message only once the CLI has started the conversation, and never records trust itself (Issue [#2447](https://github.com/ms2sato/agent-console/issues/2447); owner decision 2026-12-13).
+When the shared account has not trusted the repository, the CLI shows a trust dialog on `--resume` (in a worktree, the repository one) with "No, exit" preselected. A message typed with Enter would exit the CLI. The server therefore types the completion message only once the CLI has started the conversation, and never records trust itself (Issue [#2447](https://github.com/ms2sato/agent-console/issues/2447); owner decision 2026-12-13).
 
 **Where the gate applies.** It sits in the flush of deferred notifications (`SessionManager.flushDeferredNotifications`), per worker, for terminal workers of the builtin Claude Code agent, when either:
 
@@ -586,7 +618,7 @@ Keystrokes typed in the terminal are never held.
 
 When a new hold is opened, stores still in flight are handed to it. When no gate applies (nothing made the worker held, and the session is not one a shared account owns with a conversion message stored; the host has no `/proc`; or the worker was restarted as another agent), the flush waits for the new CLI to be ready and types each stored row as the notification it was: the conversion message first, then in the order received, with the usual pause after each, deleting each row after it was written. From that decision on, a composer send is typed as for any other worker, also while rows are still being typed. A hold's todo is resolved once they have been typed. The trust hold exists for the builtin Claude Code CLI's folder prompt; another agent receives the message as any notification, as it would have before this feature.
 
-A restart that does not complete after the kill, a failed write, a pause, or the new PTY going away ends the mark and keeps the rows; the worker is then gated again at its next flush or restart. Deleting the worker or the session, and a server shutdown, drop the mark. A second restart of the same worker that stops before its kill leaves that mark alone. One that reaches its kill while the mark is still set takes it over, also when the worker by then runs another agent: the new mark waits for the stores still in flight, and while that mark is set the earlier restart's flush does nothing. If the later restart is already over when the earlier one flushes (its mark handed to a hold, replayed to the end, or dropped because it failed), the earlier flush decides the gate for the live worker as usual.
+A restart that does not complete after the kill, a failed write, a pause, or the new PTY going away ends the mark and keeps the rows; the worker is then gated again at its next flush or restart. Deleting the worker or the session, and a server shutdown, drop the mark. A second restart of the same worker that stops before its kill leaves that mark alone. One that reaches its kill while the mark is still set takes it over, also when the worker by then runs another agent: the new mark waits for the stores still in flight, and while that mark is set the earlier restart's flush does nothing. When the later restart is over while the earlier flush is still deciding, and it installed its own worker (its mark handed to a hold or replayed to the end), the earlier flush does nothing more: the worker it was started for is no longer the session's worker, and its mark is gone. When the later restart failed after its kill and installed none, the session still holds the earlier worker without a terminal: a hold the earlier flush opens for it ends at once, the rows stay, and the next restart gates again. A later restart cannot mark before the earlier flush has begun, because nothing waits on I/O between the end of a restart and the start of its flush; the entry check in the flush guards that premise.
 
 Ruling log. The folder prompt appears on each builtin Claude Code terminal of
 the session at the first resume after a conversion, so `open()` and the restart
@@ -636,7 +668,7 @@ gated again.
 | Each cleanup script | 30 s | logged; the copies may remain in the shared account until the next attempt clears them |
 | Adding and removing the `safe.directory` entry | 10 s per run | adding: conversion ends; removing: logged |
 | The owner check before cleanup | 10 s | the copies are kept |
-| Writing the carried conversation ids after a failure before the commit | 10 s | logged as an error; the session is resumed |
+| Writing the carried conversation ids after a failure before the commit | 10 s | logged as a warning; the session is resumed |
 | Queueing a message | 60 s | logged as an error; the message is withdrawn, so that it is not published later |
 
 Adding or removing a `safe.directory` entry writes an account's global git config, which two writers cannot do at once. Every such write the server makes (the conversion's, its rollback's, worktree creation's, and repository registration's for the server's own account) takes turns per OS account, and is tried again up to three times when git reports the config file locked (a writer outside the server). A write that timed out is not tried again. Three smokes also write an account's global git config, outside these turns: `scripts/smoke/check-asrt-docker-socket-and-git-protection.ts` adds `safe.directory` entries, and `scripts/smoke/check-conversion-conversation-carry-over.ts` and `scripts/smoke/check-conversion-trust-hold.ts` remove those their runs added. A write can therefore wait for the ones ahead of it. Only the conversion's addition treats a failure as fatal; worktree creation and registration log it and go on, as before.

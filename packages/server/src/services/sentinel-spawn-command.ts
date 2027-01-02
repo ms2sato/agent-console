@@ -23,3 +23,21 @@ export function buildDirectSentinelShellCommand(sentinel: string, unsetPrefix: s
 export function buildElevatedSentinelCommand(sentinel: string): string {
   return `echo ${sentinel}; exec $SHELL`;
 }
+
+/**
+ * The line typed into an agent terminal: `<command>; exit`, so the login shell
+ * ends with the agent's status once the agent ends. Bare `exit` returns the last
+ * status, so the form needs no knowledge of the shell.
+ *
+ * Only a plain single line gets the suffix. Where appending could change what the
+ * line means or keep the agent from starting (a continued or commented-out
+ * suffix, a doubled separator), the command is returned unchanged.
+ */
+export function withExitAfterAgent(command: string): string {
+  const trimmed = command.trimEnd();
+  const isPlainLine =
+    trimmed.trim().length > 0 &&
+    !/[\r\n#]/.test(command) &&
+    !/[;&|\\]$/.test(trimmed);
+  return isPlainLine ? `${trimmed}; exit` : command;
+}

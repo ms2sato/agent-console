@@ -197,6 +197,7 @@ describe('update_repository MCP boundary: SQLite round-trip', () => {
     interactiveProcessManager = new InteractiveProcessManager(() => {}, () => {});
 
     const deps: McpDependencies = {
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

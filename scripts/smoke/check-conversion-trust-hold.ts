@@ -26,10 +26,11 @@
  *       the deferred row exists, and one open hold todo exists.
  *   (2) Same session, answered "yes" in the PTY: the message is delivered
  *       exactly once, the row is gone and the todo is done.
- *   (3) Another untrusted repository, answered "no" (Enter): the message is
- *       never written to the shell that is left, the row and the todo stay.
- *       After a restart through the worker restart route and "yes", the
- *       message is delivered exactly once and the todo is done.
+ *   (3) Another untrusted repository, answered "no" (Enter) once the hold todo
+ *       exists: the terminal ends with the CLI, nothing but that Enter is
+ *       written to any PTY, the row and the todo stay. After the next
+ *       activation through the worker restart route and "yes", the message is
+ *       delivered exactly once and the todo is done.
  *
  * What is written to a PTY is observed by wrapping the production PtyProvider:
  * each spawned PTY's `write` is recorded, then passed on unchanged.
@@ -73,19 +74,20 @@ import {
   findTurnRequest,
   fixtureRefusal,
 } from './check-conversion-conversation-carry-over.js';
-import { squash, startupScreen } from './probe-claude-folder-trust.js';
+import { lastTrustDialog, squash, startupScreen } from './probe-claude-folder-trust.js';
 import { startStubAnthropicApi, type StubAnthropicApi } from './stub-anthropic-api.js';
 import type { AppContext } from '../../packages/server/src/app-context.js';
 import type { PtyProvider } from '../../packages/server/src/lib/pty-provider.js';
 
 /**
- * Whether the output of the current PTY ends at the folder-trust dialog. Unlike
- * `startupScreen`, it does not anchor on the echo of the typed command, which
- * the shell may redraw in pieces.
+ * Whether the output of the current PTY ends at a trust dialog, about the folder
+ * or the repository. Unlike `startupScreen`, it does not anchor on the echo of
+ * the typed command, which the shell may redraw in pieces.
  */
 function atTrustDialog(output: string): boolean {
   const text = squash(output);
-  return text.lastIndexOf('Yes,Itrustthisfolder') > text.lastIndexOf('ClaudeCodev');
+  const trust = lastTrustDialog(text);
+  return trust !== null && trust.at > text.lastIndexOf('ClaudeCodev');
 }
 
 const USAGE = 'usage: bun scripts/smoke/check-conversion-trust-hold.ts <account-A-username> <account-B-username>';
@@ -527,6 +529,8 @@ async function main(): Promise<number> {
         if (found === undefined) throw new SmokeSetupError('the worker has no PTY');
         return found;
       };
+      /** True once the worker's PTY has ended. */
+      const ended = (): boolean => worker()?.pty === null;
       /** The current process's output only. */
       const output = (): string => worker()?.outputBuffer ?? '';
       const screen = (): string => squash(output()).slice(-600);
@@ -619,7 +623,7 @@ async function main(): Promise<number> {
       };
 
       return {
-        session, workerId, pid, output, screen, press, type, isLive, rows, holdTodos, written,
+        session, workerId, pid, ended, output, screen, press, type, isLive, rows, holdTodos, written,
         convert, resumeCommand, waitForDialog, close,
       };
     };
@@ -765,7 +769,7 @@ async function main(): Promise<number> {
     }
 
     // =======================================================================
-    console.log('==> (3) untrusted: the dialog is answered "no", then the worker is restarted');
+    console.log('==> (3) untrusted: the dialog is answered "no", then the worker is activated again');
     try {
       const before = await trustedByB();
       check(!noRepo.trustPaths.some((p) => before.includes(p)), `(3) control: ${accountB} has not trusted the repository`, before);
@@ -773,25 +777,26 @@ async function main(): Promise<number> {
       const converted = await opened.convert();
       await opened.waitForDialog('(3)');
       check(cliProcesses(converted.ptyPid).length === 1, '(3) control: the CLI is running at the dialog');
+      check(!opened.ended(), '(3) control: the terminal has not ended at the dialog');
+      // The hold has looked at the CLI and told the user before the answer is given.
+      const told = await waitFor(
+        async () => ((await opened.holdTodos()).some((todo) => todo.status === 'open') ? true : undefined),
+        converted.resumedAt + WORKER_READY_CAP_MS + 60_000 - Date.now(),
+      );
+      check(told === true, '(3) the hold todo exists while the dialog is open');
       // "No, exit" is preselected.
       await opened.press(ENTER);
       const exited = await waitFor(() => (cliProcesses(converted.ptyPid).length === 0 ? true : undefined), 30_000);
       check(exited === true, '(3) answering "no" ends the CLI');
-      await opened.type('echo "SHELL-ALIVE-$((40+2))"');
-      const shellAlive = await waitFor(
-        () => (squash(opened.output()).includes('SHELL-ALIVE-42') ? true : undefined),
-        30_000,
-      );
-      check(shellAlive === true, '(3) control: a shell is left, and what it prints is seen', opened.screen().slice(-200));
+      const terminalEnded = await waitFor(() => (opened.ended() ? true : undefined), 30_000);
+      check(terminalEnded === true, '(3) the terminal ends with the CLI: no shell is left', opened.screen().slice(-200));
       await waitPastDelivery(opened, converted.resumedAt, converted.commandIndex);
-      check(
-        !opened.written(converted.commandIndex + 1).includes(DIGEST_TAG),
-        '(3) the completion message was never typed into the shell',
-      );
+      const typed = opened.written(converted.commandIndex + 1);
+      check(typed === ENTER, '(3) nothing but the answer was written to any PTY after the resume command', typed.slice(0, 200));
       const shown = squash(opened.output());
       check(
         !shown.includes(DIGEST_TAG) && !shown.includes(COMPLETION_ENTRY),
-        "(3) and it appears nowhere in the worker's output",
+        "(3) and the completion message appears nowhere in the worker's output",
         opened.screen().slice(-200),
       );
       await checkHeld('(3)', opened, converted.requestsFrom);

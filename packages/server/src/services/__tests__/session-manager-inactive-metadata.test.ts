@@ -29,6 +29,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import type { Session } from '@agent-console/shared';
+import { SessionResumeInProgressError } from '../../lib/errors.js';
 import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.js';
 import { mockProcess, resetProcessMock } from '../../__tests__/utils/mock-process-helper.js';
 import { resetGitMocks } from '../../__tests__/utils/mock-git-helper.js';
@@ -42,6 +43,7 @@ import { SqliteSessionRepository } from '../../repositories/sqlite-session-repos
 import { SingleUserMode } from '../user-mode.js';
 import { McpTokenRegistry } from '../../mcp/mcp-auth.js';
 import type { SessionLifecycleCallbacks } from '../session-lifecycle-types.js';
+import type { ExecuteHookCommand } from '../session-manager.js';
 
 const TEST_CONFIG_DIR = '/test/config';
 const ptyFactory = createMockPtyFactory(30000);
@@ -72,7 +74,7 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
     delete process.env.AGENT_CONSOLE_HOME;
   });
 
-  async function createPausedSession() {
+  async function createPausedSession(hooks: { executeHookCommand?: ExecuteHookCommand; resumeCommand?: string } = {}) {
     const module = (await import(`../session-manager.js?v=inactive-metadata-${++importCounter}`)) as typeof import('../session-manager.js');
     const manager = await module.SessionManager.create({
       sessionRepository,
@@ -81,10 +83,11 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
       userMode: new SingleUserMode(ptyFactory.provider, { id: 'test-user-id', username: 'testuser', homeDir: '/home/testuser' }),
       pathExists: async () => true,
       agentManager,
+      executeHookCommand: hooks.executeHookCommand,
       mcpTokenRegistry: new McpTokenRegistry(),
       repositoryLookup: defaultRepositoryLookup,
       repositoryEnvLookup: makeRepositoryEnvLookup({
-        mapping: () => ({ name: 'test-repo', path: '/test/repo' }),
+        mapping: () => ({ name: 'test-repo', path: '/test/repo', resumeCommand: hooks.resumeCommand }),
         getWorktreeIndexNumber: async () => 5,
       }),
     });
@@ -94,8 +97,9 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
       repositoryId: 'repo-1',
       worktreeId: 'feature',
       agentId: 'claude-code',
+      title: 'old title',
     });
-    expect(await manager.pauseSession(session.id)).toEqual({ paused: true });
+    expect(await manager.pauseSession(session.id, 'user')).toEqual({ paused: true });
     return { manager, sessionId: session.id };
   }
 
@@ -225,7 +229,7 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
 
       expect(await manager.resumeSession(sessionId)).not.toBeNull();
       const save = holdReturnOfPauseSave();
-      const pausing = manager.pauseSession(sessionId);
+      const pausing = manager.pauseSession(sessionId, 'user');
       await save.committed;
       const pausedAt = (await sessionRow(sessionId))?.paused_at;
       expect(pausedAt).toBeString();
@@ -282,6 +286,94 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
     });
   }
 
+  /** A paused session whose resume stays inside its resume command until released. */
+  async function startHeldResume() {
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let reached!: () => void;
+    const running = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    const { manager, sessionId } = await createPausedSession({
+      resumeCommand: 'docker compose start',
+      executeHookCommand: async () => {
+        reached();
+        await finished;
+        return { success: true };
+      },
+    });
+    const resuming = manager.resumeSession(sessionId);
+    await running;
+    return { manager, sessionId, resuming, finish };
+  }
+
+  it('refuses a title edit while the resume command runs, and accepts it after the resume', async () => {
+    const { manager, sessionId, resuming, finish } = await startHeldResume();
+    const before = await sessionRow(sessionId);
+
+    const refusal = await manager.updateSessionMetadata(sessionId, { title: 'new title' }).then(
+      () => undefined,
+      (err: unknown) => err,
+    );
+
+    expect(refusal).toBeInstanceOf(SessionResumeInProgressError);
+    expect(refusal).toMatchObject({
+      statusCode: 409,
+      code: 'session_lifecycle_busy',
+      message: `Session ${sessionId} is busy with another request: a resume is in progress. Try again once it finishes.`,
+    });
+    expect(await sessionRow(sessionId)).toEqual(before);
+
+    finish();
+    expect(await resuming).not.toBeNull();
+    expect(manager.getSession(sessionId)?.title).toBe('old title');
+    expect((await sessionRow(sessionId))?.title).toBe('old title');
+
+    expect((await manager.updateSessionMetadata(sessionId, { title: 'new title' })).success).toBe(true);
+    expect(manager.getSession(sessionId)?.title).toBe('new title');
+    expect((await sessionRow(sessionId))?.title).toBe('new title');
+  });
+
+  it('fails a branch sync while the resume command runs, and accepts it after the resume', async () => {
+    const { manager, sessionId, resuming, finish } = await startHeldResume();
+    const before = await sessionRow(sessionId);
+
+    expect(await manager.syncBranchFromGit(sessionId, 'other-branch')).toEqual({
+      success: false,
+      error: 'session_lifecycle_busy',
+    });
+    expect(await sessionRow(sessionId)).toEqual(before);
+
+    finish();
+    expect(await resuming).not.toBeNull();
+    expect(publicValue(manager.getSession(sessionId), 'worktreeId')).toBe('feature');
+    expect((await sessionRow(sessionId))?.worktree_id).toBe('feature');
+
+    expect((await manager.syncBranchFromGit(sessionId, 'other-branch')).success).toBe(true);
+    expect(publicValue(manager.getSession(sessionId), 'worktreeId')).toBe('other-branch');
+    expect((await sessionRow(sessionId))?.worktree_id).toBe('other-branch');
+  });
+
+  for (const holder of ['conversion', 'prepare', 'parameters', 'deletion'] as const) {
+    it(`does not refuse either edit while '${holder}' holds the lifecycle lock`, async () => {
+      const { manager, sessionId } = await createPausedSession();
+      if (holder === 'deletion') {
+        expect(manager.acquireSessionDeletionLock(sessionId)).toBe(true);
+      } else {
+        expect(manager.acquireSessionLifecycleLock(sessionId, holder)).toBe(true);
+      }
+
+      expect((await manager.updateSessionMetadata(sessionId, { title: 'new title' })).success).toBe(true);
+      expect((await manager.syncBranchFromGit(sessionId, 'other-branch')).success).toBe(true);
+
+      const row = await sessionRow(sessionId);
+      expect(row?.title).toBe('new title');
+      expect(row?.worktree_id).toBe('other-branch');
+    });
+  }
+
   it('updates the git-diff worker once for a branch sync made across a resume', async () => {
     const { manager, sessionId } = await createPausedSession();
     const read = holdNextRead();
@@ -296,5 +388,76 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
     expect((await writing).success).toBe(true);
 
     expect(recorded.diffUpdates).toEqual([diffWorkers[0].id]);
+  });
+
+  describe('setParentLink', () => {
+    const link = { parentSessionId: 'new-parent', parentWorkerId: 'new-parent-worker' };
+    const columns = { parent_session_id: 'new-parent', parent_worker_id: 'new-parent-worker' };
+
+    it('writes the row of a paused session without bringing it into memory', async () => {
+      const { manager, sessionId } = await createPausedSession();
+
+      expect(await manager.setParentLink(sessionId, link)).toBe(true);
+
+      expect(await sessionRow(sessionId)).toMatchObject({ ...columns, server_pid: null });
+      expect(manager.getSession(sessionId)).toBeUndefined();
+    });
+
+    it('writes the row, memory and a broadcast of a running session', async () => {
+      const { manager, sessionId } = await createPausedSession();
+      expect(await manager.resumeSession(sessionId)).not.toBeNull();
+      const recorded = recordCallbacks(manager);
+
+      expect(await manager.setParentLink(sessionId, link)).toBe(true);
+
+      expect(await sessionRow(sessionId)).toMatchObject(columns);
+      expect(manager.getSession(sessionId)).toMatchObject(link);
+      expect(recorded.updated).toHaveLength(1);
+    });
+
+    it('keeps a link written across a resume through the next save from memory', async () => {
+      const { manager, sessionId } = await createPausedSession();
+      const update = sessionRepository.update.bind(sessionRepository);
+      sessionRepository.update = async (id, updates) => {
+        // The resume reads the row before this write reaches it.
+        expect(await manager.resumeSession(id)).not.toBeNull();
+        return update(id, updates);
+      };
+
+      expect(await manager.setParentLink(sessionId, link)).toBe(true);
+
+      expect(manager.getSession(sessionId)).toMatchObject(link);
+      expect(await sessionRow(sessionId)).toMatchObject(columns);
+    });
+
+    it('writes nothing while a resume of the session is in progress', async () => {
+      const { manager, sessionId, resuming, finish } = await startHeldResume();
+
+      expect(await manager.setParentLink(sessionId, link)).toBe(false);
+
+      expect((await sessionRow(sessionId))?.parent_session_id).toBeNull();
+      finish();
+      await resuming;
+    });
+
+    it('answers false for a session that does not exist', async () => {
+      const { manager } = await createPausedSession();
+
+      expect(await manager.setParentLink('no-such-session', link)).toBe(false);
+    });
+
+    it('puts memory back when the save of a running session fails', async () => {
+      const { manager, sessionId } = await createPausedSession();
+      expect(await manager.resumeSession(sessionId)).not.toBeNull();
+      const recorded = recordCallbacks(manager);
+      sessionRepository.save = async () => {
+        throw new Error('disk full');
+      };
+
+      await expect(manager.setParentLink(sessionId, link)).rejects.toThrow('disk full');
+
+      expect(manager.getSession(sessionId)?.parentSessionId).toBeUndefined();
+      expect(recorded.updated).toEqual([]);
+    });
   });
 });

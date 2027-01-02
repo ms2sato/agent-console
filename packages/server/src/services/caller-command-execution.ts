@@ -425,6 +425,13 @@ export interface SpawnCallerCommandDeps {
   gitImpl?: typeof git;
   /** DI seam for `writeSandboxConfigFile` (the per-command ASRT config-file write inside {@link prepareAsrtWrappedCommand}). */
   writeSandboxConfigFileImpl?: typeof writeSandboxConfigFile;
+  /**
+   * Last word before `spawnCallerCommand` spawns: called synchronously after
+   * every preparation step, with nothing awaited between it and the spawn, so
+   * what it reads is still true when the command starts. Throw to refuse; the
+   * error reaches the caller unchanged. `runCallerHookCommand` does not call it.
+   */
+  beforeSpawn?: () => void;
 }
 
 /**
@@ -606,9 +613,9 @@ async function prepareAsrtWrappedCommand(
  * when `ASRT_CLI_PATH` is absent" section for this and `run_process`'s
  * own concrete user-visible failure shape.
  *
- * A throw from `spawnAsUserImpl` itself (after the config file already
- * exists on disk) deletes the file before rethrowing -- see the inner
- * `try`/`catch` below.
+ * A throw from `deps.beforeSpawn` or from `spawnAsUserImpl` itself (after the
+ * config file already exists on disk) deletes the file before rethrowing --
+ * see the inner `try`/`catch` below.
  */
 export async function spawnCallerCommand(
   opts: SpawnAsUserOpts,
@@ -619,12 +626,17 @@ export async function spawnCallerCommand(
   logger.info({ ...context, command: opts.command }, 'Executing caller-supplied command');
   assertBashPermissionAllowed(opts.command, context);
 
+  const spawnUnlessRefused: SpawnAsUserFn = (spawnOpts) => {
+    deps.beforeSpawn?.();
+    return spawnAsUserImpl(spawnOpts);
+  };
+
   const prepared = await prepareAsrtWrappedCommand(opts, context, deps);
   if (prepared) {
     const { wrappedCommand, configFilePath, cwd } = prepared;
     let result: SpawnAsUserResult;
     try {
-      result = await spawnAsUserImpl({ ...opts, command: wrappedCommand, cwd });
+      result = await spawnUnlessRefused({ ...opts, command: wrappedCommand, cwd });
     } catch (err) {
       await deleteSandboxConfigFileSafely(configFilePath);
       throw err;
@@ -635,7 +647,7 @@ export async function spawnCallerCommand(
     return result;
   }
 
-  return spawnAsUserImpl(opts);
+  return spawnUnlessRefused(opts);
 }
 
 /**

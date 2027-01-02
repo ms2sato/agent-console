@@ -210,6 +210,11 @@ export class NotificationManager {
     worker: WorkerInfo,
     exitCode: number
   ): void {
+    // A state still waiting out its debounce is about a worker that is gone.
+    const key = this.debounceKey(session.id, worker.id);
+    clearTimeout(this.debounceTimers.get(key));
+    this.debounceTimers.delete(key);
+
     const event: NotificationEvent = {
       type: 'worker:exited',
       exitCode,

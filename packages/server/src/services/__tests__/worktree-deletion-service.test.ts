@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, afterAll, mock } from 'bun:test';
 // Must be imported before any other import whose graph reaches
 // `node:fs`/`node:fs/promises` -- `.claude/rules/testing.md`'s
 // static-import-order note. Added for Issue #2356:
@@ -11,7 +11,6 @@ import { setupMemfs, cleanupMemfs } from '../../__tests__/utils/mock-fs-helper.j
 import type { HookCommandResult, Worktree, Session } from '@agent-console/shared';
 import type { SessionManager } from '../session-manager.js';
 import type { DeleteWorktreeDeps } from '../worktree-deletion-service.js';
-import { getRepositoriesDir } from '../../lib/config.js';
 import { buildWorktreeSession } from '../../__tests__/utils/build-test-data.js';
 import { SessionPausingError } from '../../lib/errors.js';
 import {
@@ -20,9 +19,21 @@ import {
   type CallerCommandContext,
 } from '../caller-command-execution.js';
 
-// Use the real repositories directory path to avoid mocking config.js
-// (Bun's mock.module is global and pollutes other test files)
-const REPOS_DIR = getRepositoriesDir();
+const TEST_CONFIG_DIR = '/test/config';
+const previousConfigHome = process.env.AGENT_CONSOLE_HOME;
+
+// Set before each test because cleanupMemfs() deletes the variable.
+beforeEach(() => {
+  process.env.AGENT_CONSOLE_HOME = TEST_CONFIG_DIR;
+});
+
+afterAll(() => {
+  if (previousConfigHome === undefined) delete process.env.AGENT_CONSOLE_HOME;
+  else process.env.AGENT_CONSOLE_HOME = previousConfigHome;
+});
+
+// Matches getRepositoriesDir() for TEST_CONFIG_DIR, without mocking config.js.
+const REPOS_DIR = `${TEST_CONFIG_DIR}/repositories`;
 const REPO_PATH = `${REPOS_DIR}/my-repo`;
 const WORKTREE_PATH = `${REPOS_DIR}/my-repo/worktrees/wt-1`;
 const OTHER_WORKTREE_PATH = `${REPOS_DIR}/my-repo/worktrees/wt-other`;
@@ -78,6 +89,7 @@ const mockWorktreeService = {
 // Import after mocks are set up
 const {
   deleteWorktree,
+  findSessionsAtPath,
   _getDeletionsInProgress,
 } = await import('../worktree-deletion-service.js');
 
@@ -1533,5 +1545,19 @@ describe('deleteWorktree session deletion locks', () => {
 
     expect(deps.sessionManager.killSessionWorkers.mock.calls).toEqual([['sess-1']]);
     expect(deps.sessionManager.forceDeleteSessionAsDeletionLockHolder.mock.calls).toEqual([['sess-1']]);
+  });
+});
+
+describe('findSessionsAtPath', () => {
+  it('returns the live and the paused sessions at the path, and no other', async () => {
+    const at = (id: string, locationPath: string) => ({ ...DEFAULT_WORKTREE_SESSION, id, locationPath });
+    const sessionManager = createMockSessionManager(
+      [at('live', WORKTREE_PATH), at('live-elsewhere', '/elsewhere')],
+      [at('paused', WORKTREE_PATH), at('paused-elsewhere', '/elsewhere')],
+    );
+
+    const found = await findSessionsAtPath(sessionManager, WORKTREE_PATH);
+
+    expect(found.map((session) => session.id)).toEqual(['live', 'paused']);
   });
 });

@@ -8,9 +8,20 @@ import { type AgentDefinition, computeCapabilities } from '@agent-console/shared
 export const CLAUDE_CODE_AGENT_ID = 'claude-code-builtin';
 
 /**
+ * The option texts of the CLI's start-up question (trust this folder or repository), where "No, exit" is
+ * preselected, so a typed Enter exits the CLI.
+ */
+export const STARTUP_QUESTION_PATTERNS: string[] = [
+  'Yes, I trust this folder',
+  'Yes, I trust this repository',
+];
+
+/**
  * Claude Code specific asking patterns for activity detection
  * These patterns indicate when Claude is waiting for user input
  */
+// A pattern must match something only a dialog draws.
+// A sentence that an answer can contain is not a pattern.
 const ASKING_PATTERNS: string[] = [
   // Selection menu footer (most reliable - appears on all permission prompts)
   // Both footer orders are matched.
@@ -25,21 +36,14 @@ const ASKING_PATTERNS: string[] = [
   // Matches "Esc to cancel · Tab to add additional instructions"
   'Esc to cancel.*Tab to add',
 
-  // Permission prompts - Claude Code style
-  'Do you want to.*\\?', // "Do you want to create/edit/run..." prompts
-  '\\[y\\].*\\[n\\]', // Yes/No selection
-  '\\[a\\].*always', // Always allow option
-  'Allow.*\\?', // "Allow X?" prompts
-
-  // AskUserQuestion patterns
-  '\\[A\\].*\\[B\\]', // A/B selection
-  '\\[1\\].*\\[2\\]', // Numbered selection
-
   // Numbered selection menu with cursor indicator (permission prompts)
   '❯\\s+\\d+\\.\\s', // "❯ 1. Yes" style selection menu
 
   // Selection box with prompt
   '╰─+╯\\s*>\\s*$', // Box bottom + prompt
+
+  // Start-up question
+  ...STARTUP_QUESTION_PATTERNS,
 ];
 
 /**
