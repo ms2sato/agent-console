@@ -509,7 +509,7 @@ One thing in a Claude Code `settings.json` layer that agent-console does not app
 - **See:** [Bundled Agent CLI design](design/agent-cli.md)
 
 ### Session Token
-**Proposed** (design doc only, not yet implemented). The [Agent CLI](#agent-cli)'s ephemeral credential, always read from an owner-only file whose path is in `AGENT_CONSOLE_TOKEN_FILE`. On the server's machine the server mints it per worker at PTY spawn via the same registry as the [MCP Caller Token](#mcp-caller-token), with the same `{ sessionId, workerId, userId }` identity, and revokes it on session teardown. On another [execution target](#execution-target) the [runner](#runner) mints it per process, and it lives as long as the process.
+**Proposed** (design doc only, not yet implemented). The [Agent CLI](#agent-cli)'s ephemeral credential, always read from an owner-only file whose path is in `AGENT_CONSOLE_TOKEN_FILE`. On the server's machine, where one is minted, the server mints it per worker at PTY spawn via the same registry as the [MCP Caller Token](#mcp-caller-token), with the same `{ sessionId, workerId, userId }` identity, and revokes it on session teardown. On another [execution target](#execution-target) the [runner](#runner) mints it per process, and it lives as long as the process.
 - **See:** [Bundled Agent CLI design](design/agent-cli.md) "Authentication"
 
 ### Execution target
@@ -517,6 +517,18 @@ One thing in a Claude Code `settings.json` layer that agent-console does not app
 - **Aliases:** `ExecutionTarget`
 - **Contrast:** [Runner](#runner) (the program on a target); a sandbox (how a process is confined, a separate setting from where it runs)
 - **See:** [Execution Targets design](design/execution-targets.md)
+
+### Target template
+**Proposed** (design doc only, not yet implemented). What an operator registers so that the server can start an isolated box for a session: how to start the box, its [label](#target-label), and its limits (boxes alive at once, live children per session, depth).
+- **See:** [Execution Targets design](design/execution-targets.md#82-three-placements)
+
+### Target label
+**Proposed** (design doc only, not yet implemented). How far the server trusts an [execution target](#execution-target): `trusted` or `restricted`. It decides which [tool classes](#tool-class) a session there may use and how its messages are marked. The server records it; it does not create the isolation.
+- **See:** [Execution Targets design](design/execution-targets.md#81-tools-called-from-a-target)
+
+### Tool class
+**Proposed** (design doc only, not yet implemented). The group an agent operation belongs to when it is called from an [execution target](#execution-target): `own-session`, `runs-on-target`, `own-children`, `messaging`, `cross-session` or `server-wide`. A `restricted` target gets the first four.
+- **See:** [Execution Targets design](design/execution-targets.md#81-tools-called-from-a-target)
 
 ### Runner
 **Proposed** (design doc only, not yet implemented). The small program on a non-local [execution target](#execution-target). It starts processes, relays their input and output, runs one-shot commands, watches folders and forwards agents' calls to the server. It has no database, no UI and no user management, and is not an agent-console server.

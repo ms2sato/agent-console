@@ -23,7 +23,7 @@ The precedent is `gh`: a CLI on `PATH` with a token in the environment has prove
 ## Goals
 
 - PTY agent workers can operate agent-console with **zero client-side configuration**: no MCP registration, no per-project setup, no per-agent support matrix.
-- **Session-scoped ephemeral credentials**: each worker gets a token bound to its session identity, revoked when the session ends. No long-lived or account-scoped keys are handed to agents.
+- **Session-scoped ephemeral credentials**: each worker gets a token bound to its session identity, revoked when the session ends (on an execution target: per process, for the life of the process). No long-lived or account-scoped keys are handed to agents.
 - **Agent-agnostic**: works identically for Claude Code, Codex, Gemini CLI, and any custom terminal agent.
 - **Full operation parity with the MCP tool surface** from the first release on the server's machine (see Command Set).
 - **Coexistence**: MCP keeps working unchanged. Nothing breaks for existing setups.
@@ -32,7 +32,7 @@ The precedent is `gh`: a CLI on `PATH` with a token in the environment has prove
 
 - **Embedded-agent workers.** They call tools in-process (`agent-operations-embedded.ts` exposure surface); the CLI targets the PTY process boundary only.
 - **Removing MCP.** Deprecation is a separate, later decision informed by observed usage after the CLI lands.
-- **Defending against malicious co-located users.** The multi-user threat model is a single company/team whose members are trusted (see Security & Threat Model). Multi-tenant hardening is explicitly out of scope and this document is the revisit anchor if that assumption ever changes.
+- **Defending against malicious co-located users.** The multi-user threat model is a single company/team whose members are trusted (see Security & Threat Model). Multi-tenant hardening is explicitly out of scope and this document is the revisit anchor if that assumption ever changes. A restricted execution target is handled by [execution-targets.md](execution-targets.md#8-what-the-server-never-trusts-from-a-target), not by this document.
 - **A new wire protocol.** The CLI is a thin client; there is one request form, "call this operation with this input", sent to the server on its own machine and to the runner's loopback endpoint on an execution target.
 
 ## Terminology
@@ -99,10 +99,10 @@ The CLI sends one request form, "call this operation with this input", to `AGENT
 
 ### Authentication
 
-- **On the server's machine**, the server mints a **Session Token** at PTY spawn via the same registry that backs MCP Caller Tokens: identity `{ sessionId, workerId, userId: session.createdBy }`, revoked on worker/session teardown. A call carries what an MCP call from the same agent carries today, and is subject to the same mode.
+- **On the server's machine**, the CLI presents the **Session Token** where the server minted one for the worker, and otherwise calls as a terminal agent's MCP call does today; both are subject to the configured mode. A minted token comes from the same registry that backs MCP Caller Tokens: identity `{ sessionId, workerId, userId: session.createdBy }`, revoked on worker/session teardown. Whether a call from the CLI there must always present a token is decided with that step ([stage 3c](execution-targets.md#12-stages)), not here.
 - **On an execution target**, the runner mints a secret per process, checks it on every call, and forwards the call stamped with the process it came from ([Identity](execution-targets.md#7-identity)). It lives in the runner's memory, so a server restart does not invalidate it. Such calls are always verified, whatever the configured mode.
-- **Always a file, never a raw value in the environment**: the credential is written to an owner-only (`0600`) file and `AGENT_CONSOLE_TOKEN_FILE` carries its path, in every mode. This keeps the secret out of the elevated spawn's inner command string, which is argv-visible to other local users; a file path is not a secret.
-- The CLI reads the file named by `AGENT_CONSOLE_TOKEN_FILE`, or fails with a message naming the variable.
+- **Always a file, never a raw value in the environment**: the credential is written to an owner-only (`0600`) file and `AGENT_CONSOLE_TOKEN_FILE` carries its path, wherever a credential is delivered. (The variable name is a proposal; it is not the `AGENT_CONSOLE_MCP_TOKEN_FILE` that exists today.) This keeps the secret out of the elevated spawn's inner command string, which is argv-visible to other local users; a file path is not a secret.
+- On an execution target the CLI reads the file named by `AGENT_CONSOLE_TOKEN_FILE`, or fails with a message naming the variable. On the server's machine a missing file falls under the first rule.
 - Sessions without `createdBy` cannot mint a token (same constraint as the embedded-agent MCP identity). For PTY workers this degrades exactly as today's MCP mint skip does: the worker starts, and unauthenticated CLI calls are subject to the server's `AGENT_CONSOLE_MCP_AUTH` mode (`warn` logs, `enforce` rejects).
 - Baseline lifetime on the server's machine is the session lifetime (parity with MCP Caller Tokens). An optional TTL + re-issue endpoint (`agent-console auth refresh`) is deferred to Open Questions.
 

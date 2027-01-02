@@ -187,8 +187,8 @@ on the target. AgentConsole never copies a personal login to a target.
 - **Server to target.** The runner executes what the server asks, so it must know it reached the
   real server: it validates the server's certificate for a configured address.
 - **OS user on the target.** The server sends the OS username from its own user record. The runner
-  maps it to the local account of the same name and fails when there is none; the existing
-  fall-back to the service's own account does not apply on a runner. A target declares one of two
+  maps it to the local account of the same name and fails when there is none; there
+  is no fall-back to another account on a runner. A target declares one of two
   policies: `named-accounts` (the runner may switch user, as the server does today) or
   `single-user` (the runner runs unprivileged as one account and refuses any other name).
 - **Agent calls from a target.** How the agent makes the call is section 7.1 (a bundled command;
