@@ -1478,15 +1478,15 @@ Opening a backup made with `.backup` can create `-wal` and `-shm` files beside i
 
 ### Trying an upgrade on a copy
 
-> **Warning:** do not start a second server on an unchanged copy of the database
-> on the host where the server runs. It can end the running server's agents,
-> even from another data directory, and it resumes the copy's sessions with
-> their real agent commands
+> **Warning:** start a server on a copy of the database only on another
+> machine, or in a container with its own process namespace. A second server on
+> the same machine can end the running server's agents, even from another data
+> directory, and it resumes the copy's sessions with their real agent commands
 > ([#2699](https://github.com/ms2sato/agent-console/issues/2699)).
 
-Before the copy's **first** start, pause every session in it and clear the
-recorded server. Run this on the copy only, never on the live `data.db`
-(replace the path):
+Also, before the copy's **first** start, pause every session in it and clear the
+recorded server, so that it resumes no agent. Run this on the copy only, never on
+the live `data.db` (replace the path):
 
 ```bash
 bun -e '
@@ -1498,9 +1498,9 @@ bun -e '
 '
 ```
 
-This was checked for the two effects above, in single-user mode. It does not
-cover other work the copy carries, such as queued jobs and integrations, and it
-was not checked in multi-user mode. A host that no server uses is safer.
+This stops the copy from resuming sessions. It does not cover other work the copy
+carries, such as queued jobs and integrations, and it was not checked in
+multi-user mode. It does not replace the separate machine or container.
 
 ### Other processes
 
