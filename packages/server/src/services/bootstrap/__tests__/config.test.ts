@@ -149,6 +149,22 @@ describe('loadBootstrapConfig', () => {
     expect(reason).not.toContain('MARKER');
   });
 
+  it('rejects a repeated top-level key and names the key and the line', async () => {
+    const text = 'version: 1\nrepositories:\n  - key: app\n    path: /srv/app\nrepositories: []\n';
+    expect(await rejection(text)).toBe('repositories: duplicate key on line 5');
+  });
+
+  it('rejects a repeated top-level key even when the later one is empty', async () => {
+    const text = 'version: 1\ninboundWebhooks: []\nrepositories:\n  - key: app\n    path: /srv/app\ninboundWebhooks: []\n';
+    expect(await rejection(text)).toBe('inboundWebhooks: duplicate key on line 6');
+  });
+
+  it('accepts a block scalar that contains text looking like a top-level key', async () => {
+    const text = VALID.replace('      Do the thing.\n', '      repositories: not a key\n      version: 99\n');
+    const result = await load(text);
+    expect(result.ok).toBe(true);
+  });
+
   it('reports how many more problems there were after the first', async () => {
     const reason = await rejection('version: 1\nrepositories:\n  - key: A\n    path: rel\n');
     expect(reason).toContain('(+1 more)');
