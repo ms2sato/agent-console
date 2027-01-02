@@ -1537,9 +1537,11 @@ An older version does not know some values that the newer one writes:
 
 1. Stop the server.
 2. Take a backup (above).
-3. Run the following as the service account, with the same bun as the backup
-   command. It is one transaction. It first prints every one-shot timer that it
-   removes (session, time and text), so that they can be made again later:
+3. Run the following. It is one transaction. It first prints every one-shot
+   timer that it removes (session, time and text), so that they can be made
+   again later. In the block, replace the first word, `bun`, with the start of
+   the backup command, `sudo -u agentconsole /usr/local/bin/bun` (your service
+   account, and the bun in `ExecStart`):
 
    ```bash
    bun -e '
@@ -1558,6 +1560,12 @@ An older version does not know some values that the newer one writes:
 
 4. Deploy the previous version.
 
+The version with schema version 57 starts and runs on a file that is still in
+WAL mode, so changing the journal mode is not required. Change it if the backups
+that version takes before a migration must be complete: run step 2 of
+[Going back to the previous journal mode](#going-back-to-the-previous-journal-mode)
+after step 3 above and before step 4.
+
 Sessions, repeating timers, TODOs and memos stay. Notices that the newer version
 had stored but not yet delivered reach the agent as a digest that says they
 arrived while the session was paused. Conditional wakeups made on the newer
@@ -1573,8 +1581,9 @@ Reverting the code alone leaves the file in WAL mode, and an older version's cop
 taken before a migration would then be incomplete. To go back:
 
 1. Stop the server.
-2. As the service account, with nothing else connected, and with the same bun as
-   the backup command (the installed `sqlite3` may be older than 3.51.3):
+2. With nothing else connected, run the following (bun, because the installed
+   `sqlite3` may be older than 3.51.3). Replace the first word, `bun`, with the
+   start of the backup command, `sudo -u agentconsole /usr/local/bin/bun`:
 
    ```bash
    bun -e '
