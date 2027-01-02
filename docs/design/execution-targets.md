@@ -28,7 +28,9 @@ the runner was installed in; the server only records it as a label (section 8).
 - **Location**: a (target, path, OS user) triple; the only way code names a folder (section 6).
 - **Entrance**: the way an agent calls an operation (MCP tool, or the bundled command). All
   entrances reach the same operation (section 7.1).
-- **Unreachable**: the server has no connection to a session's target. Not paused, not ended.
+- **Unreachable**: the server has no connection to a session's target. It says nothing about the session
+  itself: it does not make a session paused or ended, and a paused session's target can be
+  unreachable too.
 
 ## 3. The boundary
 
@@ -222,14 +224,17 @@ on the target. AgentConsole never copies a personal login to a target.
   - The runner gives every call a call id. A call that arrives while there is no connection has
     not been sent; it is sent, in arrival order per process, when the connection returns.
   - A call that was sent and whose answer did not come back is asked again **with the same call
-    id**. The server keeps the answers of recent calls by (target, boot, call id) in memory and
-    returns the stored answer instead of applying the call twice. On a planned stop the server
+    id**. The server records a call by (target, boot, call id) in memory **before** it runs the
+    operation, and keeps the answer there afterwards. A repeated id never runs the operation
+    again: it waits for the one still running, or gets the stored answer. On a planned stop the server
     finishes the calls it has accepted before it closes the runner connection.
   - If the server lost its memory in between (it crashed mid-call), the outcome cannot be known.
     The runner then answers "outcome unknown: check before repeating". It never re-applies.
   - The hold is bounded in time (a setting, shorter than the agent's own tool-call time limit;
-    that limit is unverified) and in number per process. Past either bound the call fails with a
-    retryable "server unavailable" answer, as a call to a stopped server does today.
+    that limit is unverified) and in number per process. Past either bound the answer depends on
+    what the runner knows: a call it never sent fails with a retryable "server unavailable", as a
+    call to a stopped server does today; a call it sent without getting an answer fails with
+    "outcome unknown: check before repeating", because it may have taken effect.
   Timers and notices are server-side and resume when it returns.
 
 ### 7.1 One operation, thin entrances
@@ -256,8 +261,8 @@ caller runs and however it calls.
 
 - **The command cannot drift from the MCP tool**, because neither is written by hand per
   operation: the MCP registrations and the command's subcommands, flags and help are both
-  produced from the registry. An operation added to the registry appears in both; a subcommand
-  with no registry entry cannot exist. The command sends one request form, "call this operation
+  produced from the registry. An operation added to the registry appears in both from the same
+  build; a subcommand with no registry entry cannot exist. The command sends one request form, "call this operation
   with this input".
 - **On a target the runner provides everything.** The command ships inside the runner's build, so
   it always matches the runner. At process start the runner puts it on the process's `PATH` and
@@ -266,6 +271,11 @@ caller runs and however it calls.
   any target. This is why the command, not MCP, is the entrance on a target: an MCP registration
   lives in each agent's own configuration, per place and per kind of agent, and cannot carry a
   secret that is new for every process.
+- **A runner may be older than the server** (section 11), and its command then lacks the newer
+  operations. The server's answer to `hello` names the operations it offers; the command lists
+  those its build does not know in one line, as needing a runner update, and answers the same when
+  one is called. Within one protocol major an operation's input changes only in ways an older
+  command can still call; an operation the server no longer has is refused by name.
 - **Which entrance a session is told to use** (the report-back instruction in a child's prompt,
   the reply instruction in a message notice) is a value the session's target supplies, next to
   `agentBaseUrl()`. Code that writes those texts has no branch on the kind of target.
@@ -363,7 +373,9 @@ sessions. Six rules:
 2. **A tool that starts a session starts it on the caller's target** unless the caller's target
    lists the requested target in its `mayStartOn` setting. Defaults: `local` may start on every
    registered target and template (registering one is the operator's statement that sessions may
-   run there); any other target may start only on itself, and an operator adds more. Two limits on
+   run there); any other target may start only on itself, and an operator adds more.
+   For a per-session box "itself" means its template: the child gets a fresh box, with its own
+   target record, and never shares the parent's box (section 9.2). Two limits on
    the setting, checked when it is saved: a `restricted` target may list only `restricted` targets
    and templates (a child never gets more than its parent, section 9.2); and listing `local` for a
    non-local target is an explicit choice, because it lets that target's sessions run commands on
@@ -412,7 +424,8 @@ sessions. Six rules:
    settings on the target or template: messages per sender per time window; kept, undelivered
    messages per (sender, receiver), well below the per-session cap; and body size. Over a bound
    the send is **refused with the reason**; it is never accepted and then dropped, and it never
-   evicts another sender's kept message.
+   evicts another sender's kept message: when the receiver's kept messages are already at the
+   per-session cap, whoever sent them, a restricted sender's message is refused as retryable.
 
 ### 8.2 Three placements
 
@@ -539,8 +552,8 @@ and gives none (8.1 rule 5).
 | Situation | Agents | Tools called by sessions | Between sessions | People |
 |---|---|---|---|---|
 | Normal operation | run | all available, on every target | works | works |
-| The server restarts (a deploy) | local: end and auto-resume, as today. On targets: keep working | on targets: held, then answered when the server is back; past the bound, refused as retryable (section 7) | resumes when the server is back; nothing already accepted is lost | the UI is back with the server |
-| The connection to one target is cut | on that target: keep working. Others: unaffected | from that target: held, then refused as retryable. Others: unaffected | messages to that target's sessions are kept and delivered on return (9.3) | that target's sessions show `unreachable`; typing into them is refused until it returns |
+| The server restarts (a deploy) | local: end and auto-resume, as today. On targets: keep working | on targets: held, then answered when the server is back; past the bound, answered as section 7 says | resumes when the server is back; nothing already accepted is lost | the UI is back with the server |
+| The connection to one target is cut | on that target: keep working. Others: unaffected | from that target: held, then answered as section 7 says. Others: unaffected | messages to that target's sessions are kept and delivered on return (9.3) | that target's sessions show `unreachable`; typing into them is refused until it returns |
 | A target's runner restarts | that target's processes end; its sessions restart there | resume with the new processes | kept messages are delivered after the restart | as after a server restart today, for that target only |
 
 So tools, session-to-session work and work with people are available the whole time a session
@@ -610,7 +623,10 @@ asked in that time is held or kept, not dropped, up to the stated bounds.
    owner gate) and the instruction texts for local sessions switched. Until 3c, local sessions
    are told to use MCP and sessions on a target the command; after it, every session can be
    told the same line.
-4. **Embedded agents, `run_process`, file viewer, uploads, conversation features.**
+4. **Embedded agents, `run_process`, file viewer, uploads, conversation features.** Until an
+   operation's port exists on a target, the dispatcher refuses that operation from a session there
+   ("not available on this target yet"), whatever the target's classes; it never falls back to
+   running on the server's machine.
 5. **Target templates and short-lived boxes; runner updates; optionally a runner for `local`.**
 
 ### PoC pass lines

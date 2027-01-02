@@ -548,7 +548,7 @@ One thing in a Claude Code `settings.json` layer that agent-console does not app
 - **See:** [Execution Targets design](design/execution-targets.md#71-one-operation-thin-entrances)
 
 ### Unreachable (execution target)
-**Proposed** (design doc only, not yet implemented). The server has no connection to a session's [execution target](#execution-target). The session is neither paused nor ended, and its processes may still be running; nothing is written to its record.
+**Proposed** (design doc only, not yet implemented). The server has no connection to a session's [execution target](#execution-target). Separate from the session's own state: losing the connection does not pause or end a session, writes nothing to its record, and its processes may still be running; a session can also be paused while its target is unreachable.
 - **See:** [Execution Targets design](design/execution-targets.md#5-server-restart-and-reconciliation)
 
 ### Compaction

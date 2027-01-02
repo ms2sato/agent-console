@@ -91,7 +91,7 @@ Notes:
 
 - `delegate` is top-level (not under a noun) because it is the highest-frequency cross-session operation and the one whose ergonomics matter most in callback instructions.
 - `proc run` is kept for parity even though a PTY agent already has a shell: `run_process` provides server-managed lifecycle (survives the agent, elevation to the session owner, later `proc write` / `proc kill` from other sessions), which a plain shell subprocess does not.
-- Parameters map from the MCP input schemas to flags (`--repository-id`, `--prompt`, `--branch`, ...). Parameters the CLI can default from the environment are defaulted: e.g. `delegate` defaults `--repository-id` from `AGENT_CONSOLE_REPOSITORY_ID` and `--parent-session-id` / `--parent-worker-id` from the session identity vars — which structurally removes the "parentless embedded delegate" failure mode observed in #1260 verification (the CLI always knows who is calling).
+- Parameters map from the MCP input schemas to flags (`--repository-id`, `--branch`, ...); a body parameter (a prompt, a message) maps to standard input or a file option, never to a flag holding the text. Parameters the CLI can default from the environment are defaulted: e.g. `delegate` defaults `--repository-id` from `AGENT_CONSOLE_REPOSITORY_ID` and `--parent-session-id` / `--parent-worker-id` from the session identity vars — which structurally removes the "parentless embedded delegate" failure mode observed in #1260 verification (the CLI always knows who is calling).
 
 ### Transport
 
