@@ -8284,6 +8284,33 @@ describe('SessionManager', () => {
       expect(result).toBe('shared1');
     });
 
+    it.each([
+      ['has no createdBy', undefined],
+      ['has a createdBy that matches no user', 'user-unknown-uuid'],
+    ])('returns null for a LIVE session that %s', async (_label, createdBy) => {
+      const manager = await getSessionManagerWithUserRepo(buildStubUserRepo());
+      await manager.createSession(
+        { type: 'worktree', locationPath: '/test/live-path', repositoryId: 'repo-1', worktreeId: 'feature-u', agentId: 'claude-code' },
+        { createdBy },
+      );
+
+      expect(await manager.resolveWorktreeOwnerUsername('/test/live-path')).toBeNull();
+    });
+
+    it.each([
+      ['has no createdBy', undefined],
+      ['has a createdBy that matches no user', 'user-unknown-uuid'],
+    ])('returns null for a PAUSED session that %s', async (_label, createdBy) => {
+      const manager = await getSessionManagerWithUserRepo(buildStubUserRepo());
+      const session = await manager.createSession(
+        { type: 'worktree', locationPath: '/test/paused-path', repositoryId: 'repo-1', worktreeId: 'feature-v', agentId: 'claude-code' },
+        { createdBy },
+      );
+      await manager.pauseSession(session.id, 'user');
+
+      expect(await manager.resolveWorktreeOwnerUsername('/test/paused-path')).toBeNull();
+    });
+
     it('returns null when no session (live or paused) owns the path', async () => {
       const manager = await getSessionManagerWithUserRepo(buildStubUserRepo());
 

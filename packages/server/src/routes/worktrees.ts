@@ -296,16 +296,18 @@ const worktrees = new Hono<AppBindings>()
       return c.json({ error: 'Worktree is being deleted' }, 409);
     }
 
-    // Multi-user mode must run the branch/pull git invocations as the
-    // worktree's owning session's spawn user (the OS user that owns the
+    // Multi-user mode must run the clean check and the branch/pull git
+    // invocations as the owning session's account (the OS user that owns the
     // worktree), not as the requesting viewer -- using the viewer's
     // identity on a shared worktree reintroduces dubious-ownership
     // failures (#1622's rule). Resolve once, reused by both branch reads
     // and the pull itself below. resolveWorktreeOwnerUsername checks live
     // sessions, then paused (persisted-but-not-in-memory) sessions, so a
     // PAUSED shared worktree is resolved the same way as an active one.
-    // Falls back to the requester when no session (live or paused) owns
-    // this path (e.g. the repository's primary worktree).
+    // Falls back to the requester when the resolver returns null: no session
+    // (live or paused) owns this path (e.g. the repository's primary
+    // worktree), the owning session has no `createdBy`, or its `createdBy`
+    // does not match a user.
     const pullIdentity =
       (await sessionManager.resolveWorktreeOwnerUsername(worktreePath)) ?? authUser.username;
 
@@ -328,7 +330,7 @@ const worktrees = new Hono<AppBindings>()
     (async () => {
       try {
         // Check working directory is clean
-        const clean = await isWorkingDirectoryClean(worktreePath);
+        const clean = await isWorkingDirectoryClean(worktreePath, pullIdentity);
         if (!clean) {
           broadcastToApp({
             type: 'worktree-pull-failed',
@@ -342,9 +344,8 @@ const worktrees = new Hono<AppBindings>()
         // Get current branch for the success message
         const branch = await getCurrentBranch(worktreePath, pullIdentity);
 
-        // Execute git pull --ff-only. Thread the resolved identity (the
-        // worktree's owning session's spawn user, falling back to the
-        // requester when no session owns this path) so multi-user mode
+        // Execute git pull --ff-only. Thread the resolved identity
+        // (`pullIdentity`, see above) so multi-user mode
         // runs the network fetch as that user (picks up their
         // SSH_AUTH_SOCK / gitconfig via the elevation helper); otherwise
         // SSH-URL remotes fail with Permission denied, or a shared
@@ -389,10 +390,10 @@ const worktrees = new Hono<AppBindings>()
   .delete('/:id/worktrees/*', async (c) => {
     const repoId = c.req.param('id');
     const { repositoryManager, sessionManager, worktreeService, jobQueue, findOpenPullRequest } = c.get('appContext');
-    // Resolve the identity that runs the deletion: the worktree's OWNING
-    // session's spawn user (checked live, then paused), falling back to
-    // the requester only when no session owns this path (e.g. orphan
-    // cleanup with no session at all). That identity threads into the
+    // Resolve the identity that runs the deletion: the owning session's
+    // account (checked live, then paused), falling back to the requester
+    // when no session owns this path (e.g. orphan cleanup with no session
+    // at all) or the owning session has no resolvable account. That identity threads into the
     // open-PR check (`gh pr list` runs under the owner's own gh auth),
     // executeCleanupCommandIfConfigured (an operator-authored command that
     // must run as the account the repository owner configured, not

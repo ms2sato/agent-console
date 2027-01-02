@@ -2102,8 +2102,9 @@ export function createMcpApp(deps: McpDependencies): Hono {
           //    user in multi-user mode: (a) `git worktree remove` + fallback
           //    `rm -rf`, and (b) `findOpenPullRequest`'s `gh pr list` open-PR
           //    check. When `createdBy` is unset or the UUID does not resolve
-          //    (legacy / orphan sessions), `requestUsername` is null and
-          //    `runAsUser` bypasses elevation — current behaviour preserved.
+          //    (legacy / orphan sessions), `requestUsername` is null: multi-user
+          //    mode refuses the removal below, and in single-user mode
+          //    `runAsUser` runs directly.
           //    Resolution shared with `delegate_to_worktree` / `run_process` /
           //    `create_conditional_wakeup` via `resolveRequestUsername` (see
           //    `.claude/rules/elevation-helpers.md`). The MCP caller-auth
@@ -2114,6 +2115,10 @@ export function createMcpApp(deps: McpDependencies): Hono {
             userRepository,
             { toolName: 'remove_worktree', sessionId },
           );
+
+          if (requestUsername === null && serverConfig.AUTH_MODE === 'multi-user') {
+            return errorResult('This session has no owner account. Remove the worktree from the web UI.');
+          }
 
           // No caller-identity fallback for the precheck: `checkCallerOwnsSession`
           // above already rejects any presented token whose `userId` does not

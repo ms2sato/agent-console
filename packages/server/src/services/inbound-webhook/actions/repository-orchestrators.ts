@@ -67,6 +67,7 @@ export function createDeliverySessionLookup(
 async function displaySlug(repository: Repository, deps: RepositoryOrchestratorsDeps): Promise<string> {
   const getOrgRepoFromPath = deps.getOrgRepoFromPath ?? getOrgRepoFromPathDefault;
   try {
+    // No person starts this read, so the server process runs it.
     return (await getOrgRepoFromPath(repository.path)) ?? repository.name;
   } catch (error) {
     logger.debug({ err: error, repositoryId: repository.id }, 'Could not read the remote slug; using the repository name');

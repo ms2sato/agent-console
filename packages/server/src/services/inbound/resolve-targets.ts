@@ -232,6 +232,7 @@ export async function resolveTargets(
       const repository = deps.getRepository(session.repositoryId);
       if (!repository) continue;
 
+      // No person starts this read, so the server process runs it.
       const orgRepo = await getOrgRepoFromPath(repository.path);
       if (!orgRepo) continue;
 
@@ -341,6 +342,7 @@ async function findMatchingRepositories(
 
   for (const repository of deps.getAllRepositories()) {
     try {
+      // No person starts this read, so the server process runs it.
       const orgRepo = await getOrgRepoFromPath(repository.path);
       if (!orgRepo) continue;
       if (isMatchingRepository(orgRepo, repositoryName)) {
