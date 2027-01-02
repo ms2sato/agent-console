@@ -150,7 +150,7 @@ describe('holding the completion message of a converted session', () => {
         const { session, workerId, pty, from } = await resumed();
 
         await until(() => typed(pty, from).length === 1);
-        expect(await rowsOf(session.id)).toHaveLength(0);
+        await until(async () => (await rowsOf(session.id)).length === 0);
         expect(await allTodos(session.id)).toHaveLength(0);
         expect(listeners(session.id, workerId)).toBe(0);
         expect(readConfigDir).not.toHaveBeenCalled();
@@ -220,7 +220,7 @@ describe('holding the completion message of a converted session', () => {
         await readAgain(pty);
         expect(counts()).toEqual([2, 2]);
 
-        await h.manager.pauseSession(session.id);
+        await h.manager.pauseSession(session.id, 'user');
         const before = readLive.mock.calls.length;
         await h.manager.resumeSession(session.id);
         ready(ptyOf(session.id, workerId));
@@ -317,7 +317,7 @@ describe('holding the completion message of a converted session', () => {
       answer(pty);
 
       await until(() => typed(pty, from).length === 2);
-      expect(await arrived).toEqual({ ok: true, deferred: true });
+      expect(await arrived).toEqual({ ok: true, deferred: 'held' });
       expect(typed(pty, from)[1]).toContain('LATE-TIMER');
       // The first digest's Enter went out before the second was typed.
       const written = pty.writtenData.slice(from);
@@ -401,7 +401,7 @@ describe('holding the completion message of a converted session', () => {
         scope: 'session',
         status: 'open',
         title: 'Answer the prompt in the terminal',
-        body: 'This session now runs as shared1. Its agent has not received the completion message yet, because the CLI in the terminal is waiting for an answer (for example, whether to trust this folder) or has exited. Open the terminal and answer it. Pressing Enter alone selects "No, exit". If you see a shell prompt instead of the agent, restart the worker. The message is delivered once the agent is running.',
+        body: 'This session now runs as shared1. Its agent has not received the completion message yet, because the CLI in the terminal is waiting for an answer (for example, whether to trust this folder) or has exited. Open the terminal and answer it. Pressing Enter alone selects "No, exit". If the agent has ended, choose Restart Session in the session settings menu, then Continue (-c). If it ends again at once with "No conversation found", restart with New Session. The message is delivered once the agent is running.',
         sessionId: session.id,
         createdBy: { userId: h.ownerId },
         assigneeUserId: null,
@@ -433,7 +433,7 @@ describe('holding the completion message of a converted session', () => {
       const embedded = workerOfType(session, 'embedded-agent');
       const agent = (await h.manager.createWorker(session.id, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID, name: 'Claude' }))!;
       spyOn(h.manager, 'sendEmbeddedAgentSystemNotification').mockResolvedValue({ ok: true } as never);
-      await h.manager.pauseSession(session.id);
+      await h.manager.pauseSession(session.id, 'user');
       await h.manager.deliverWorkerNotification(session.id, embedded.id, conversionParams());
       await h.manager.resumeSession(session.id);
       const pty = ptyOf(session.id, agent.id);

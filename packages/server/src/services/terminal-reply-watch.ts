@@ -19,7 +19,7 @@ export interface TerminalReplySource {
   readonly pty: unknown;
   readonly activityState: AgentActivityState;
   /** Called on every chunk of output, and once more when the process is gone. */
-  readonly postInjectionOutputWaiters: Set<() => void>;
+  readonly postInjectionOutputWaiters: Set<(chunk?: string) => void>;
 }
 
 /**

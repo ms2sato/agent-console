@@ -205,6 +205,7 @@ describe('Boundary: a comment on an agent-created TODO item reaches the creating
     mcpApp.route(
       '',
       createMcpApp({
+        isManagedSession: () => false,
         sessionManager,
         repositoryManager: await RepositoryManager.create({ jobQueue }),
         agentManager,

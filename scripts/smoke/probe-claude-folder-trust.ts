@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 /**
- * Measures how the REAL `claude` CLI behaves around its folder-trust dialog
- * (Issue #2444), through the server's own path: `SessionManager` spawns the
- * built-in agent in a real PTY, the production `ActivityDetector` reads its
- * output, and input goes through `writeWorkerInput`. The model is a stub on
+ * Measures how the REAL `claude` CLI behaves around its trust dialog, which
+ * asks about a folder or about a repository (Issue #2444), through the server's
+ * own path: `SessionManager` spawns the built-in agent in a real PTY, the
+ * production `ActivityDetector` reads its output, and input goes through
+ * `writeWorkerInput`. The model is a stub on
  * loopback (`stub-anthropic-api.ts`), so nothing is billed.
  *
  * Invocation: bun scripts/smoke/probe-claude-folder-trust.ts
@@ -27,10 +28,14 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { assertNoClaudeAuth, CLAUDE_AUTH_ENV_VARS } from './isolated-claude-config.js';
 import { startStubAnthropicApi } from './stub-anthropic-api.js';
+import { STARTUP_QUESTION_PATTERNS } from '../../packages/server/src/services/agents/claude-code.js';
 import type { AppContext } from '../../packages/server/src/app-context.js';
 
 const STUB_API_KEY = 'sk-ant-stub-not-a-key';
 const SLOW_TURN = 'MEASURE-SLOW-TURN';
+const ASK_TURN = 'MEASURE-ASKING-LINE';
+/** A line the built-in agent's asking patterns match. */
+const ASK_LINE = 'Do you want to proceed?';
 const DOWN = '\x1b[B';
 const ESC = '\x1b';
 const ENTER = '\r';
@@ -45,14 +50,59 @@ export function squash(output: string): string {
   return output.replace(/\x1b\][^\x07]*\x07/g, '').replace(/\x1b\[[0-9;?<>]*[a-zA-Z]/g, '').replace(/\s+/g, '');
 }
 
+export type TrustDialog = 'folder' | 'repository';
+
+/** The product's list of the options that answer yes. The last word of each names what the dialog asks about. */
+const TRUST_OPTIONS = STARTUP_QUESTION_PATTERNS.map((option) => ({
+  dialog: option.split(' ').at(-1) as TrustDialog,
+  squashed: option.replace(/\s+/g, ''),
+}));
+
+/** The trust dialog drawn last in `squashed` output, with where its yes option starts. */
+export function lastTrustDialog(squashed: string): { dialog: TrustDialog; at: number } | null {
+  let last: { dialog: TrustDialog; at: number } | null = null;
+  for (const option of TRUST_OPTIONS) {
+    const at = squashed.lastIndexOf(option.squashed);
+    if (at >= 0 && (!last || at > last.at)) last = { dialog: option.dialog, at };
+  }
+  return last;
+}
+
+/**
+ * The first line of what was drawn after the last command typed into the shell,
+ * as readable text: what an error names when the screen is not one the probe
+ * knows. A dialog is drawn under a horizontal rule, so the line after the first
+ * rule is preferred over a notice the CLI printed before it.
+ */
+export function firstScreenLine(output: string): string {
+  /* eslint-disable no-control-regex */
+  const lines = output
+    .replace(/\x1b\][^\x07]*\x07/g, '')
+    .replace(/\x1b\[\d*[CG]/g, ' ')
+    .replace(/\x1b\[[\d;]*[HfBE]/g, '\n')
+    .replace(/\x1b\[[0-9;?<>]*[a-zA-Z]/g, '')
+    .replace(/\x1b[78=>]/g, '')
+    .split(/[\r\n]+/);
+  /* eslint-enable no-control-regex */
+  const typed = lines.reduce((found, line, index) => (/claude\s+--(session-id|resume)/.test(line) ? index : found), -1);
+  const drawn = lines.slice(typed + 1).map((line) => line.replace(/\s+/g, ' ').trim());
+  const rule = drawn.findIndex((line) => /^\u2500+$/.test(line));
+  return drawn.slice(rule + 1).find((line) => line !== '') ?? '';
+}
+
+export type StartupScreen = `${TrustDialog}-dialog` | 'unknown-dialog' | 'ready' | 'neither';
+
 /** What the CLI shows after the last command typed into the shell. */
-export function startupScreen(output: string): 'dialog' | 'ready' | 'neither' {
+export function startupScreen(output: string): StartupScreen {
   const text = squash(output);
   const start = Math.max(text.lastIndexOf('claude--session-id'), text.lastIndexOf('claude--resume'));
   if (start < 0) return 'neither';
   const after = text.slice(start);
   if (after.includes('ClaudeCodev')) return 'ready';
-  return after.includes('Yes,Itrustthisfolder') ? 'dialog' : 'neither';
+  const trust = lastTrustDialog(after);
+  if (trust) return `${trust.dialog}-dialog`;
+  // The footer is drawn after the options, so a known dialog is not mistaken for an unknown one half-way.
+  return after.includes('entertoconfirm') ? 'unknown-dialog' : 'neither';
 }
 
 interface SessionFiles {
@@ -179,7 +229,10 @@ async function main(): Promise<number> {
     `export PATH='${binDir}':"$PATH"\nexport CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nexport DISABLE_AUTOUPDATER=1\n`,
   );
 
-  const stub = startStubAnthropicApi({ replyDelayMs: (body) => (body.includes(SLOW_TURN) ? 6000 : 0) });
+  const stub = startStubAnthropicApi({
+    replyDelayMs: (body) => (body.includes(SLOW_TURN) ? 6000 : 0),
+    replyText: (body) => (body.includes(ASK_TURN) ? ASK_LINE : undefined),
+  });
   let context: AppContext | undefined;
   let shutdown: ((c: AppContext) => Promise<void>) | undefined;
   const sessionIds: string[] = [];
@@ -256,9 +309,12 @@ async function main(): Promise<number> {
           const found = startupScreen(output());
           return found === 'neither' ? undefined : found;
         }).catch(async (err: unknown) => {
-          throw new ProbeSetupError(`${String(err)}: ${squash(output()).slice(-600)}`);
+          throw new ProbeSetupError(`${String(err)}; first line seen: "${firstScreenLine(output())}": ${squash(output()).slice(-600)}`);
         });
-        if (shown === 'dialog') await delay(INPUT_SETTLE_MS);
+        if (shown === 'unknown-dialog') {
+          throw new ProbeSetupError(`the CLI shows a dialog this probe does not know in ${folder}; first line seen: "${firstScreenLine(output())}"`);
+        }
+        if (shown !== 'ready') await delay(INPUT_SETTLE_MS);
         return shown;
       };
       const type = async (text: string) => {
@@ -282,7 +338,8 @@ async function main(): Promise<number> {
       const record = () => sessionFiles(configDir).records[0];
       const exitCli = async () => {
         await type('/exit');
-        await waitFor('the CLI to exit', () => !hasRecordFile(configDir));
+        // The record goes first; the CLI can still write its config until its process, and with it the terminal, ends.
+        await waitFor('the CLI to exit', () => !hasRecordFile(configDir) && worker().pty === null);
       };
       const resume = async () => {
         useConfig(configDir, folder);
@@ -323,13 +380,6 @@ async function main(): Promise<number> {
     await delay(12_000);
     observe('detector state changes during a turn the model answers after 6 s', cli.statesSince(turnStarted));
     await cli.exitCli();
-    // The detector must be able to say something else than idle here, or its idle during the dialog says nothing.
-    const printed = Date.now();
-    await cli.type('echo "Do you want to proceed?"');
-    await delay(2000);
-    const printedStates = cli.statesSince(printed).map((s) => s.state);
-    check(printedStates.includes('asking'), "M4 control: the worker's detector reports asking for a line that matches its patterns", printedStates);
-
     let resumedAt = Date.now();
     await cli.resume();
     check((await cli.screen()) === 'ready', 'M1 control: --resume in the trusted folder shows no dialog');
@@ -350,7 +400,7 @@ async function main(): Promise<number> {
     writeClaudeConfig(resumeConfig, []);
     resumedAt = Date.now();
     await cli.resume();
-    check((await cli.screen()) === 'dialog', 'M1: --resume in an untrusted folder shows the dialog');
+    check((await cli.screen()) === 'folder-dialog', 'M1: --resume in an untrusted folder shows the folder dialog');
     let sawRecord = false;
     for (let i = 0; i < 50; i += 1) {
       sawRecord ||= hasRecordFile(resumeConfig);
@@ -362,15 +412,15 @@ async function main(): Promise<number> {
     check((await cli.readLive()).kind === 'none', 'M1: the production reader answers none during the dialog');
     const dialogStates = cli.statesSince(resumedAt).map((s) => s.state);
     check(
-      dialogStates.every((s) => s === 'idle') && ctx.sessionManager.getWorkerActivityState(cli.session.id, cli.workerId) === 'idle',
-      'M4: the detector reports idle while the dialog is shown, never asking',
+      dialogStates.includes('asking') && ctx.sessionManager.getWorkerActivityState(cli.session.id, cli.workerId) === 'asking',
+      'M4: the detector reports asking while the dialog is shown',
       dialogStates,
     );
     const readyAt = Date.now();
     await ctx.sessionManager.waitForWorkerReady(cli.session.id, cli.workerId);
     const readyMs = Date.now() - readyAt;
     check(
-      readyMs < WORKER_READY_CAP_MS / 2 && startupScreen(cli.output()) === 'dialog',
+      readyMs < WORKER_READY_CAP_MS / 2 && startupScreen(cli.output()) === 'folder-dialog',
       'M4: waitForWorkerReady resolves well before its cap, with the dialog still shown',
       { ms: readyMs, outputBytes: cli.worker().postInjectionOutputBytes, floor: WORKER_READY_MIN_OUTPUT_BYTES },
     );
@@ -392,10 +442,28 @@ async function main(): Promise<number> {
     check(timeline.at(-1)?.status === 'idle', 'M2: the record ends at status idle', timeline.at(-1));
     const sequence = cli.statesSince(resumedAt);
     observe('M2: detector states from spawn (ms, state)', sequence);
-    check(sequence.length > 0 && sequence.every((s) => s.state === 'idle'), 'M2: the detector reports nothing but idle from spawn to after the answer');
+    const sinceAnswer = cli.statesSince(answeredAt);
+    check(
+      sinceAnswer.length > 0 && sinceAnswer.every((s) => s.state === 'idle'),
+      'M2: the detector reports idle from the Enter that answers yes, never asking again',
+      sinceAnswer,
+    );
     check((await cli.screen()) === 'ready', 'M2: the CLI starts after the answer');
     check(squash(cli.output()).split(SLOW_TURN).length > 1, 'M2: the earlier conversation is on screen');
     check(trustedKeys(resumeConfig).includes(resumeDir), 'M2: the CLI itself recorded the trust', trustedKeys(resumeConfig));
+
+    // The detector reports asking for a matching line the running CLI prints, so asking is not special to the dialog.
+    // Asked last: a resume would draw this line again from the conversation.
+    const askedAt = Date.now();
+    await cli.type(ASK_TURN);
+    const askShown = await waitFor('the line on screen', () => squash(cli.output()).includes(squash(ASK_LINE))).catch(() => false);
+    await delay(2000);
+    const askStates = cli.statesSince(askedAt).map((s) => s.state);
+    check(
+      askShown && askStates.includes('asking'),
+      "M4 control: the worker's detector reports asking for a matching line the CLI prints",
+      { shown: askShown, states: askStates },
+    );
     await cli.close();
 
     // -----------------------------------------------------------------------
@@ -421,14 +489,18 @@ async function main(): Promise<number> {
         const child = kind === 'plain' ? folder(cellName, 'gp', 'p', 'child') : (await makeWorktree(cellName)).tree;
         const trusted = { self: [child], parent: [path.dirname(child)], grandparent: [path.dirname(path.dirname(child))], none: [] }[trustAt];
         // An ancestor of a worktree does not count: what counts is the worktree or its main repository.
-        const expected = trustAt === 'none' || (kind === 'worktree' && trustAt !== 'self') ? 'dialog' : 'ready';
+        const dialog = kind === 'plain' ? 'folder-dialog' : 'repository-dialog';
+        const expected = trustAt === 'none' || (kind === 'worktree' && trustAt !== 'self') ? dialog : 'ready';
         const shown = await firstScreen(child, trusted);
-        check(shown === expected, `M3: ${kind}, trust on ${trustAt}: ${expected === 'ready' ? 'no dialog' : 'dialog'}`, shown);
+        check(shown === expected, `M3: ${kind}, trust on ${trustAt}: ${expected === 'ready' ? 'no dialog' : expected}`, shown);
       }
     }
+    const repository = await createScratchGitRepo({ parentDir: folder('m3-repository-none', 'repo'), name: 'main-' });
+    const repositoryShown = await firstScreen(realpathSync(repository.dir), []);
+    check(repositoryShown === 'folder-dialog', 'M3: git repository that is not a worktree, trust on none: folder-dialog', repositoryShown);
     const mainParent = await makeWorktree('m3-worktree-main-parent');
     const mainParentShown = await firstScreen(mainParent.tree, [path.dirname(mainParent.main)]);
-    check(mainParentShown === 'dialog', 'M3: worktree outside the main repository, trust on the main repository\'s parent: dialog', mainParentShown);
+    check(mainParentShown === 'repository-dialog', 'M3: worktree outside the main repository, trust on the main repository\'s parent: repository-dialog', mainParentShown);
     const mainTrusted = await makeWorktree('m3-worktree-main');
     const mainShown = await firstScreen(mainTrusted.tree, [mainTrusted.main]);
     check(mainShown === 'ready', 'M3: worktree outside the main repository, trust on the main repository: no dialog', mainShown);
@@ -438,7 +510,8 @@ async function main(): Promise<number> {
       const child = made?.tree ?? folder('m3-written-plain', 'child');
       const configDir = newConfig([]);
       const opened = await open(child, configDir);
-      check((await opened.screen()) === 'dialog', `M3: untrusted ${kind} shows the dialog before the answer`);
+      const dialog = made ? 'repository-dialog' : 'folder-dialog';
+      check((await opened.screen()) === dialog, `M3: untrusted ${kind} shows the ${dialog} before the answer`);
       await opened.press(DOWN, ENTER);
       await waitFor('the record after answering yes', () => opened.record());
       const keys = trustedKeys(configDir);
@@ -465,8 +538,8 @@ async function main(): Promise<number> {
         const shown = await opened.screen();
         const promptShowsLink = squash(opened.output()).includes(`${link}$`);
         check(promptShowsLink === (startVia === 'link'), `M5: the shell's own path is the ${startVia} one`);
-        const expected = trustOn === 'physical' ? 'ready' : 'dialog';
-        check(shown === expected, `M5: trust on the ${trustOn} path, started via the ${startVia} path: ${expected === 'ready' ? 'no dialog' : 'dialog'}`, shown);
+        const expected = trustOn === 'physical' ? 'ready' : 'folder-dialog';
+        check(shown === expected, `M5: trust on the ${trustOn} path, started via the ${startVia} path: ${expected === 'ready' ? 'no dialog' : expected}`, shown);
         await opened.close();
       }
     }
@@ -477,19 +550,18 @@ async function main(): Promise<number> {
       const dir = folder(`m6-${answer === 'Esc' ? 'esc' : 'enter'}`);
       const configDir = newConfig([]);
       const opened = await open(dir, configDir);
-      check((await opened.screen()) === 'dialog', `M6 (${answer}): the dialog is shown`);
+      check((await opened.screen()) === 'folder-dialog', `M6 (${answer}): the dialog is shown`);
       const cliPid = await waitFor('the CLI to identify itself', () => sessionFiles(configDir).pids[0]);
       const ptyPid = opened.worker().pty?.pid;
       check(alive(cliPid) && ptyPid !== undefined && cliPid !== ptyPid, `M6 (${answer}): control: the CLI process is alive before the answer`);
+      check(ptyPid !== undefined && alive(ptyPid), `M6 (${answer}): control: the worker has a PTY before the answer`);
       await opened.press(answer === 'Esc' ? ESC : ENTER);
       await delay(5000);
       check(!alive(cliPid), `M6 (${answer}): the CLI exits`);
-      const pty = opened.worker().pty;
-      await opened.type('echo "SHELL-ALIVE-$((40+2))"');
-      await delay(2000);
+      // The agent command ends its shell when the CLI exits.
       check(
-        pty !== null && alive(pty.pid) && squash(opened.output()).includes('SHELL-ALIVE-42'),
-        `M6 (${answer}): the PTY stays, with a shell that runs commands`,
+        opened.worker().pty === null && ptyPid !== undefined && !alive(ptyPid),
+        `M6 (${answer}): the terminal ends with the CLI`,
       );
       check(!hasRecordFile(configDir), `M6 (${answer}): no <pid>.json exists`);
       observe(`M6 (${answer}): files left in sessions/`, sessionFiles(configDir).names.length);

@@ -59,4 +59,5 @@
  * there is no risk of a real desktop `open` invocation. Add that import
  * here if a future file under this directory reaches those endpoints.
  */
-export {};
+// The orphan sweep does nothing in tests; see the preload's header.
+import '@agent-console/server/src/__tests__/utils/noop-orphan-sweep-preload';

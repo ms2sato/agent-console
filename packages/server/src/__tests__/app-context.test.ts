@@ -11,6 +11,8 @@ import type { InternalProcessPtyNotification, PtyNotificationParams } from '../l
 import { rootLogger } from '../lib/logger.js';
 import { SessionManager } from '../services/session-manager.js';
 import { InterSessionMessageService } from '../services/inter-session-message-service.js';
+import { CLAUDE_CODE_AGENT_ID } from '../services/agents/claude-code.js';
+import { isConfigDirProbe } from '../services/claude-config-dir.js';
 import type { EnsureMemoryDirFn } from '../lib/memory-dir.js';
 import type { SpawnAsUserFn, SpawnAsUserOpts } from '../services/privilege-elevation.js';
 import { toSpawnAsUserResult, type FakeFileSink, type FakeSubprocess } from './utils/fake-spawn-as-user.js';
@@ -18,6 +20,7 @@ import { mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { SqliteEmbeddedAgentRepository } from '../repositories/sqlite-embedded-agent-repository.js';
+import { SqliteDeferredWorkerNotificationRepository } from '../repositories/sqlite-deferred-worker-notification-repository.js';
 import type { EmbeddedAgentDefinition } from '@agent-console/shared';
 import { getPtyProvider } from '../lib/pty-provider.js';
 import { serverConfig } from '../lib/server-config.js';
@@ -25,6 +28,8 @@ import type { TerminalPtySpawnRequest } from '../services/user-mode.js';
 import { MockPty, createMockPtyFactory, createMockPtyProvider } from './utils/mock-pty.js';
 import { buildPersistedWorktreeSession } from './utils/build-test-data.js';
 import type { CallerCommandContext } from '../services/caller-command-execution.js';
+
+const insertDeferred = SqliteDeferredWorkerNotificationRepository.prototype.insert;
 
 function createDeferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void;
@@ -45,6 +50,24 @@ async function waitForCondition(
     }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+}
+
+/** A persisted worker that a session resume restores without starting a PTY or any process. */
+function dormantEmbeddedWorker(id: string) {
+  return {
+    id,
+    name: id,
+    type: 'embedded-agent' as const,
+    embeddedAgentId: 'not-activated',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    deliverInitialPromptOnActivation: false,
+    sdkSessionId: null,
+    pid: null,
+    autoCompaction: true,
+    model: null,
+    reasoningEffort: null,
+    contextWindowTokens: null,
+  };
 }
 
 // Caller-command context is logged only (Issue #2333); it has no bearing on
@@ -148,6 +171,12 @@ describe('AppContext', () => {
       expect(appContext.sharedAccountRepository).toBeDefined();
     });
 
+    it('counts no session as declared in the bootstrap config by default', async () => {
+      appContext = await createTestContext();
+
+      expect(appContext.isManagedSession('any-session')).toBe(false);
+    });
+
     it('gives the session manager the prepare service that reminds a worker that came back', async () => {
       const wired = spyOn(SessionManager.prototype, 'setPrepareReminder');
       try {
@@ -231,6 +260,19 @@ describe('AppContext', () => {
       expect(state.recipient('session-1')).toBe('worker-1');
     });
 
+    it('has a conversion pause a session as a person does', async () => {
+      appContext = await createTestContext();
+      // Reads the wiring: the public conversion needs a shared account and a second OS user.
+      const { deps } = appContext.sessionOwnershipConversionService as unknown as {
+        deps: { pauseSession: (sessionId: string) => Promise<{ paused: boolean }> };
+      };
+      const pause = spyOn(appContext.sessionManager, 'pauseSession');
+
+      await deps.pauseSession('session-1');
+
+      expect(pause.mock.calls[0]?.slice(0, 2)).toEqual(['session-1', 'user']);
+    });
+
     it('should use in-memory database for isolation', async () => {
       appContext = await createTestContext();
 
@@ -284,6 +326,8 @@ describe('AppContext', () => {
         saveAll: async () => {},
         delete: async () => {},
         update: async () => false,
+        restorePause: async () => false,
+        setPauseOrigin: async () => false,
         findSessionRefsByRepositoryId: async () => [],
       };
 
@@ -408,6 +452,31 @@ describe('AppContext', () => {
       }
     });
 
+    it('gives the session manager a reader that asks through the user mode\'s PTY spawn', async () => {
+      const context = await createAppContext({ dbPath: ':memory:' });
+      // No real process: the refused spawn is enough to see what the reader asked for.
+      const spawnPty = spyOn(context.userMode, 'spawnPty').mockImplementation(() => {
+        throw new Error('no terminal in this test');
+      });
+      try {
+        const answer = await context.sessionManager['askConversationExistence']({
+          agentId: CLAUDE_CODE_AGENT_ID,
+          sessionId: 'session-1',
+          conversationId: 'conversation-1',
+          username: 'someone',
+          cwd: '/worktree',
+          repositoryEnvVars: {},
+        });
+
+        expect(answer).toBe('unknown');
+        expect(spawnPty).toHaveBeenCalledTimes(1);
+        expect(isConfigDirProbe(spawnPty.mock.calls[0]![0])).toBe(true);
+      } finally {
+        spawnPty.mockRestore();
+        await shutdownAppContext(context);
+      }
+    });
+
     it('should reset global database when using createAppContext', async () => {
       // This test verifies that the global db variable is reset after shutdown,
       // which is important for dev server restart and test re-execution.
@@ -472,6 +541,49 @@ describe('AppContext', () => {
       } finally {
         shutdownSpy.mockRestore();
         stopSpy.mockRestore();
+      }
+    });
+
+    // Fails when the call is removed, or moved after the database closes.
+    it('saves the sessions after disposing the session manager and before closing the database', async () => {
+      const context = await createTestContext();
+      const order: string[] = [];
+      const originalDispose = context.sessionManager.dispose.bind(context.sessionManager);
+      const originalPersist = context.sessionManager.persistSessionsForShutdown.bind(context.sessionManager);
+      const originalDestroy = context.db.destroy.bind(context.db);
+      spyOn(context.sessionManager, 'dispose').mockImplementation(() => {
+        order.push('sessionManager.dispose');
+        originalDispose();
+      });
+      spyOn(context.sessionManager, 'persistSessionsForShutdown').mockImplementation(async () => {
+        order.push('persistSessionsForShutdown');
+        await originalPersist();
+      });
+      spyOn(context.db, 'destroy').mockImplementation(async () => {
+        order.push('db.destroy');
+        await originalDestroy();
+      });
+
+      await shutdownAppContext(context);
+
+      expect(order).toEqual(['sessionManager.dispose', 'persistSessionsForShutdown', 'db.destroy']);
+    });
+
+    // Fails when the call is removed, or when its failure is not caught.
+    it('logs a failed session write once and still closes the database', async () => {
+      const context = await createTestContext();
+      spyOn(context.sessionManager, 'persistSessionsForShutdown').mockRejectedValue(new Error('disk full'));
+      const destroy = spyOn(context.db, 'destroy');
+      const errorSpy = spyOn(rootLogger, 'error');
+
+      try {
+        await shutdownAppContext(context);
+
+        const logged = errorSpy.mock.calls.filter((call) => call[1] === 'Failed to save sessions at shutdown');
+        expect(logged).toHaveLength(1);
+        expect(destroy).toHaveBeenCalledTimes(1);
+      } finally {
+        errorSpy.mockRestore();
       }
     });
 
@@ -657,7 +769,7 @@ describe('AppContext', () => {
           locationPath: os.tmpdir(),
           serverPid: null,
           pausedAt: '2026-01-01T00:00:00.000Z',
-          workers: [],
+          workers: [dormantEmbeddedWorker('w1')],
           dataScope: 'repository',
           dataScopeSlug: 'sched-repo',
         }),
@@ -672,7 +784,7 @@ describe('AppContext', () => {
         onTrueMessage: 'done',
       });
 
-      await sessionManager.pauseSession('sched-session');
+      await sessionManager.pauseSession('sched-session', 'user');
 
       expect(timerManager.listTimers('sched-session')[0]?.suspendedAt).toBeDefined();
       expect(conditionalWakeupManager.listWakeups('sched-session')[0]?.status).toBe('suspended');
@@ -718,6 +830,222 @@ describe('AppContext', () => {
       expect(once.id).not.toBe(interval.id);
     });
 
+    /** An interval tick whose notice is held inside its insert, fired through the shipping timer callback. */
+    async function tickHeldInInsert() {
+      appContext = await createAppContext({ dbPath: ':memory:' });
+      const { sessionManager, sessionRepository, timerManager, db } = appContext;
+      await mkdir(os.tmpdir(), { recursive: true });
+      await sessionRepository.save(
+        buildPersistedWorktreeSession({
+          id: 'late-tick-session',
+          locationPath: os.tmpdir(),
+          serverPid: null,
+          workers: [dormantEmbeddedWorker('w1')],
+          dataScope: 'repository',
+          dataScopeSlug: 'late-tick-repo',
+        }),
+      );
+      expect(await sessionManager.resumeSession('late-tick-session')).not.toBeNull();
+      const gate = createDeferred<void>();
+      expect(SqliteDeferredWorkerNotificationRepository.prototype.insert).toBe(insertDeferred);
+      let inserting = false;
+      const insertSpy = spyOn(SqliteDeferredWorkerNotificationRepository.prototype, 'insert').mockImplementation(
+        async function (this: SqliteDeferredWorkerNotificationRepository, ...args) {
+          inserting = true;
+          await gate.promise;
+          return insertDeferred.apply(this, args);
+        },
+      );
+      const deliverSpy = jest.spyOn(sessionManager, 'deliverWorkerNotification');
+      let timer!: { id: string };
+      jest.useFakeTimers();
+      try {
+        timer = timerManager.createTimer({ sessionId: 'late-tick-session', workerId: 'w1', intervalSeconds: 60, action: 'tick' });
+        jest.advanceTimersByTime(60_000);
+      } finally {
+        jest.useRealTimers();
+      }
+      await waitForCondition(() => inserting);
+      const sources = async () =>
+        (await db.selectFrom('deferred_worker_notifications').select('source_id').execute()).map((r) => r.source_id);
+      return {
+        timerManager,
+        timerId: timer.id,
+        sources,
+        finish: async () => {
+          gate.resolve();
+          await deliverSpy.mock.results[0]!.value;
+          insertSpy.mockRestore();
+          expect(SqliteDeferredWorkerNotificationRepository.prototype.insert).toBe(insertDeferred);
+        },
+      };
+    }
+
+    // Without the discard in the timer callback this fails.
+    it('leaves no waiting tick of an interval timer deleted while the tick was being recorded', async () => {
+      const { timerManager, timerId, sources, finish } = await tickHeldInInsert();
+      expect(timerManager.deleteTimer(timerId)).toBe(true);
+
+      await finish();
+
+      for (let i = 0; i < 100 && (await sources()).length > 0; i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(await sources()).toEqual([]);
+    });
+
+    // With "the server is stopping" deciding instead of "this timer was deleted", this fails.
+    it('leaves no waiting tick of a timer deleted before the timers were disposed', async () => {
+      const { timerManager, timerId, sources, finish } = await tickHeldInInsert();
+      timerManager.deleteTimer(timerId);
+      timerManager.disposeAll();
+
+      await finish();
+
+      for (let i = 0; i < 100 && (await sources()).length > 0; i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(await sources()).toEqual([]);
+    });
+
+    // With a missing timer alone deciding, this fails.
+    it('keeps the waiting tick of an interval timer whose delivery returns after the timers were disposed', async () => {
+      const { timerManager, timerId, sources, finish } = await tickHeldInInsert();
+      timerManager.disposeAll();
+
+      await finish();
+
+      // As long as the deleted case takes to see its row go.
+      for (let i = 0; i < 100; i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(await sources()).toEqual([`timer:${timerId}`]);
+    });
+
+    it('keeps the waiting tick of an interval timer that still exists', async () => {
+      const { timerId, sources, finish } = await tickHeldInInsert();
+
+      await finish();
+
+      expect(await sources()).toEqual([`timer:${timerId}`]);
+    });
+
+    // Mutations caught: the timer tick not asking SessionManager, asking about another worker, the answer
+    // being always false, the interval timer kept on 'worker-removed', or a resume publishing no workers.
+    // The second worker's refused delivery is the control for a temporary failure.
+    it('removes an interval timer at its next tick after its worker is deleted, and keeps the other worker\'s timer', async () => {
+      appContext = await createAppContext({ dbPath: ':memory:' });
+      const { sessionManager, sessionRepository, timerManager, db } = appContext;
+      await mkdir(os.tmpdir(), { recursive: true });
+      await sessionRepository.save(
+        buildPersistedWorktreeSession({
+          id: 'removed-worker-session',
+          locationPath: os.tmpdir(),
+          serverPid: null,
+          workers: [dormantEmbeddedWorker('w-deleted'), dormantEmbeddedWorker('w-kept')],
+          dataScope: 'repository',
+          dataScopeSlug: 'removed-worker-repo',
+        }),
+      );
+      expect(await sessionManager.resumeSession('removed-worker-session')).not.toBeNull();
+      const deliverSpy = jest
+        .spyOn(sessionManager, 'deliverWorkerNotification')
+        .mockImplementation(async () => ({ ok: false, error: 'later', reason: 'deferral-failed' }));
+      const rowIds = async () => (await db.selectFrom('timers').select('id').execute()).map((r) => r.id);
+
+      let deleted!: { id: string };
+      let kept!: { id: string };
+      jest.useFakeTimers();
+      try {
+        const base = { sessionId: 'removed-worker-session', intervalSeconds: 60, action: 'tick' };
+        deleted = timerManager.createTimer({ ...base, workerId: 'w-deleted' });
+        kept = timerManager.createTimer({ ...base, workerId: 'w-kept' });
+      } finally {
+        jest.useRealTimers();
+      }
+      // Fake timers cannot be switched on around an existing handle, so the chains are re-armed under
+      // them after the delete (a reset restarts the wait from now).
+      expect(await sessionManager.deleteWorker('removed-worker-session', 'w-deleted')).toBe(true);
+      jest.useFakeTimers();
+      try {
+        timerManager.resetTimer(deleted.id);
+        timerManager.resetTimer(kept.id);
+        jest.advanceTimersByTime(60_000);
+      } finally {
+        jest.useRealTimers();
+      }
+
+      await waitForCondition(() => timerManager.listTimers('removed-worker-session').length === 1);
+      expect(timerManager.listTimers('removed-worker-session').map((t) => t.id)).toEqual([kept.id]);
+      await waitForCondition(() => deliverSpy.mock.calls.length >= 1);
+      expect(deliverSpy.mock.calls.map((c) => c[1])).toEqual(['w-kept']);
+      let ids = await rowIds();
+      for (let i = 0; i < 100 && ids.includes(deleted.id); i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+        ids = await rowIds();
+      }
+      expect(ids).toEqual([kept.id]);
+    });
+
+    // What a session that replaces a deleted one relies on: nothing of the deleted one reaches anybody.
+    it('delivers nothing of a deleted session: its interval timer, its wakeup and a notice stored for it end with it', async () => {
+      appContext = await createAppContext({ dbPath: ':memory:' });
+      const { sessionManager, sessionRepository, timerManager, conditionalWakeupManager, db } = appContext;
+      await mkdir(os.tmpdir(), { recursive: true });
+      for (const id of ['old-session', 'new-session']) {
+        await sessionRepository.save(
+          buildPersistedWorktreeSession({
+            id,
+            locationPath: os.tmpdir(),
+            worktreeId: id,
+            serverPid: null,
+            workers: [dormantEmbeddedWorker(`${id}-w`)],
+            dataScope: 'repository',
+            dataScopeSlug: 'replaced-session-repo',
+          }),
+        );
+        expect(await sessionManager.resumeSession(id)).not.toBeNull();
+      }
+      const deliverSpy = jest
+        .spyOn(sessionManager, 'deliverWorkerNotification')
+        .mockImplementation(async () => ({ ok: true }));
+      await new SqliteDeferredWorkerNotificationRepository(db).insert(
+        {
+          id: 'stored-notice',
+          sessionId: 'old-session',
+          workerId: 'old-session-w',
+          kind: 'internal-timer',
+          sourceId: null,
+          paramsJson: '{}',
+          replyToSessionId: null,
+          createdAt: new Date().toISOString(),
+        },
+        10,
+      );
+      const target = { sessionId: 'old-session', workerId: 'old-session-w' };
+
+      jest.useFakeTimers();
+      try {
+        timerManager.createTimer({ ...target, intervalSeconds: 60, action: 'tick' });
+        await conditionalWakeupManager.createWakeup({
+          ...target,
+          intervalSeconds: 60,
+          conditionScript: 'exit 0',
+          onTrueMessage: 'done',
+        });
+        expect(await sessionManager.deleteSession('old-session')).toBe(true);
+        jest.advanceTimersByTime(3_600_000);
+      } finally {
+        jest.useRealTimers();
+      }
+
+      expect(timerManager.listTimers('old-session')).toEqual([]);
+      expect(conditionalWakeupManager.listWakeups('old-session')).toEqual([]);
+      expect(deliverSpy).not.toHaveBeenCalled();
+      const waiting = await db.selectFrom('deferred_worker_notifications').select('session_id').execute();
+      expect(waiting).toEqual([]);
+    });
+
     it('ends a conditional wakeup blocked by an unresolved Bash permission policy through the real onWakeup -> deliverWorkerNotification wiring (Issue #2376)', async () => {
       // createTestContext() wires ConditionalWakeupManagerClass with a no-op
       // onWakeup callback (see the "Create conditional wakeup manager
@@ -755,7 +1083,7 @@ describe('AppContext', () => {
           locationPath: os.tmpdir(),
           serverPid: null,
           createdBy: owner.id,
-          workers: [],
+          workers: [dormantEmbeddedWorker('w1')],
           dataScope: 'repository',
           dataScopeSlug: 'blocked-wakeup-repo',
         }),

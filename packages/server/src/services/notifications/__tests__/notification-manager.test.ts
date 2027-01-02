@@ -487,6 +487,24 @@ describe('NotificationManager', () => {
       manager.dispose();
     });
 
+    it('should drop the pending notification of a worker that exits inside its debounce window', async () => {
+      await setupRepoIntegration();
+      const { manager, slackHandler } = createNotificationManager(createMockSlackHandler(), {
+        debounceSeconds: 0.05,
+        triggers: allTriggersEnabled,
+      });
+
+      manager.onActivityChange(testSession, testWorker, 'asking');
+      expect(manager.hasPendingDebounceForTest(testSession.id, testWorker.id)).toBe(true);
+      manager.onWorkerExit(testSession, testWorker, 1);
+
+      expect(manager.hasPendingDebounceForTest(testSession.id, testWorker.id)).toBe(false);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(slackHandler.send.mock.calls.map(([context]) => context.event.type)).toEqual(['worker:exited']);
+
+      manager.dispose();
+    });
+
     it('should send worker:exited notification immediately without debouncing', async () => {
       await setupRepoIntegration();
       const { manager, slackHandler } = createNotificationManager(createMockSlackHandler(), {

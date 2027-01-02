@@ -3504,3 +3504,75 @@ describe('runLoop — which Claude Code the claude-sdk engine runs (#2535)', () 
     expect(calls).toBe(0);
   });
 });
+
+describe('runLoop — a message written on the idle of a turn that auto-compacts', () => {
+  const gate = () => {
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { open, opened };
+  };
+
+  it('runs it as a turn: the idle is reported only once the compaction is over', async () => {
+    class OverThresholdAdapter implements ProviderAdapter {
+      async *run(_req: ProviderRunRequest): AsyncIterable<ProviderEvent> {
+        yield { type: 'text-delta', text: 'reply' };
+        yield {
+          type: 'done',
+          finishReason: 'stop',
+          usage: { promptTokens: 900, completionTokens: 10, totalTokens: 910 },
+        };
+      }
+    }
+    const events: EmbeddedAgentEvent[] = [];
+    const errors: string[] = [];
+    const firstIdle = gate();
+    const secondIdle = gate();
+    const secondHandled = gate();
+    let idles = 0;
+    const message = (id: string, text: string) =>
+      JSON.stringify({ v: 1, type: 'user-message', id, text });
+    const io: LoopIO = {
+      async *readCommands() {
+        yield initCommand({ compaction: { auto: true, contextWindowTokens: 1000 } });
+        yield message('turn-1', 'FIRST');
+        // The server writes its next message as soon as it reads `idle`.
+        await firstIdle.opened;
+        await new Promise((resolve) => setImmediate(resolve));
+        yield message('turn-2', 'SECOND');
+        secondHandled.open();
+        await secondIdle.opened;
+        yield JSON.stringify({ v: 1, type: 'shutdown' });
+      },
+      writeEvent: (event) => {
+        pushClientEvent(events, event);
+        if (event.type === 'state' && event.state === 'idle') {
+          idles++;
+          if (idles === 1) firstIdle.open();
+          if (idles === 2) secondIdle.open();
+        }
+      },
+      logError: (m) => errors.push(m),
+      writeStderrLine: () => {},
+    };
+
+    await runLoop(
+      io,
+      makeFactories({
+        createAdapter: () => new OverThresholdAdapter(),
+        loadCompactionPrompt: async () => {
+          // A compaction that starts after an `idle` was already reported is
+          // held until the message written on that `idle` has been handled.
+          if (idles > 0) await secondHandled.opened;
+          return { content: 'DISTIL', origin: 'bundled-default' };
+        },
+      }),
+    );
+
+    expect(errors).toEqual([]);
+    expect(
+      events.flatMap((e) => (e.type === 'assistant-message' ? [e.turnId] : [])),
+    ).toEqual(['turn-1', 'turn-2']);
+  });
+});

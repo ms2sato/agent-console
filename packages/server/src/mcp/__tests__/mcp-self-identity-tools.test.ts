@@ -212,6 +212,7 @@ describe('MCP self-identity resolution across eleven tool arguments (Issue #1696
     interactiveProcessManager = new InteractiveProcessManager(() => {}, () => {});
     interSessionMessageService = new InterSessionMessageService();
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,

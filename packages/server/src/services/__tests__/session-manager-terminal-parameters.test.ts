@@ -242,7 +242,7 @@ describe('SessionManager.setTerminalAgentParameters (Issue #2410)', () => {
       const onSessionUpdated = mock((_session: Session) => {});
       manager.setSessionLifecycleCallbacks({ onSessionUpdated });
       const held = holdNextSave();
-      const pause = manager.pauseSession(session.id);
+      const pause = manager.pauseSession(session.id, 'user');
       await held.entered;
       expect(manager.isPausing(session.id)).toBe(true);
 
@@ -252,7 +252,8 @@ describe('SessionManager.setTerminalAgentParameters (Issue #2410)', () => {
 
       expect(agentWorkerOf(manager.getSession(session.id)!)).not.toHaveProperty('model');
       expect((await persistedWorker(session.id, workerId)).model).toBeNull();
-      expect(onSessionUpdated).not.toHaveBeenCalled();
+      // The pause's managed stop may broadcast; nothing carries the refused model.
+      expect(JSON.stringify(onSessionUpdated.mock.calls)).not.toContain('opus-x');
       expect(manager.acquireSessionLifecycleLock(session.id)).toBe(true);
       manager.releaseSessionLifecycleLock(session.id);
       held.release();
@@ -392,7 +393,7 @@ describe('SessionManager.setTerminalAgentParameters (Issue #2410)', () => {
       const session = await createWorktreeSession(manager);
       const workerId = agentWorkerOf(session).id;
       await manager.setTerminalAgentParameters(session.id, workerId, { model: 'opus-x' });
-      await manager.pauseSession(session.id);
+      await manager.pauseSession(session.id, 'user');
 
       const paused = (await manager.getAllPausedSessions()).find((s) => s.id === session.id)!;
       expect(agentWorkerOf(paused).model).toBe('opus-x');

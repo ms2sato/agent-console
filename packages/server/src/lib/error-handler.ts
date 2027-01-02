@@ -29,10 +29,10 @@ export const errorHandler: MiddlewareHandler = async (c, next) => {
 /**
  * Duck-typed check for an HTTPException-shaped error.
  *
- * Deliberately not `instanceof HTTPException`: `@hono/mcp` imports
- * `HTTPException` from `@jsr/hono__hono`, a second copy of hono, so
- * `instanceof hono/http-exception` is false for the exceptions it throws.
- * The shape (`status` number + `getResponse` function) is what both copies share.
+ * Deliberately not `instanceof HTTPException`: a dependency that brings its own
+ * copy of hono (for example one published through JSR) throws exceptions that
+ * are not instances of this package's class. The shape (`status` number +
+ * `getResponse` function) is what the copies share.
  */
 export function isHttpExceptionLike(err: unknown): err is Error & { status: number; getResponse: () => Response } {
   return (

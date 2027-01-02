@@ -10,6 +10,7 @@
  * - Enables proper test isolation with in-memory databases
  */
 
+import type { IsManagedSession } from './services/session-converter-service.js';
 import * as fsPromises from 'fs/promises';
 import type { Kysely } from 'kysely';
 import type { Database } from './database/schema.js';
@@ -54,9 +55,17 @@ import type { BranchWatcherService as BranchWatcherServiceType } from './service
 import type { InboundIntegrationInstance } from './services/inbound/index.js';
 import { initializeInboundIntegration } from './services/inbound/index.js';
 import { runBootstrap } from './services/bootstrap/apply.js';
-import { runBootstrapSessions } from './services/bootstrap/apply-sessions.js';
-import { createBootstrapSessionDeps } from './services/bootstrap/session-ports.js';
-import { createWorktreeWithSession } from './services/worktree-creation-service.js';
+import { bootstrapEntryPlans, runBootstrapSessions, type BootstrapSessionDeps } from './services/bootstrap/apply-sessions.js';
+import { ManagedSessionRecreation } from './services/bootstrap/managed-session-recreation.js';
+import { isDeletionInProgress } from './services/worktree-deletion-service.js';
+import { ManagedSessionCheck, type ManagedSessionCheckDeps } from './services/bootstrap/managed-session-check.js';
+import { ManagedSessionKeeper } from './services/bootstrap/managed-session-keeper.js';
+import { ManagedSessions } from './services/bootstrap/managed-sessions.js';
+import { ManagedSessionResume } from './services/bootstrap/managed-session-resume.js';
+import { createFolderNotice, createManagedSessionTelling } from './services/bootstrap/managed-session-telling.js';
+import { ManagedSessionFolder } from './services/bootstrap/managed-session-folder.js';
+import { createBootstrapSessionDeps, createRestartNotices } from './services/bootstrap/session-ports.js';
+import { createWorktreeWithSession, setUpRecreatedWorktree } from './services/worktree-creation-service.js';
 import { SqliteBootstrapBindingRepository } from './repositories/sqlite-bootstrap-binding-repository.js';
 import { initializeDatabase, createDatabaseForTest, closeDatabase, getGlobalDatabase } from './database/connection.js';
 import { JobQueue as JobQueueClass } from './jobs/job-queue.js';
@@ -81,6 +90,7 @@ import { SqliteConditionalWakeupRepository } from './repositories/sqlite-conditi
 import { SqliteUserRepository } from './repositories/sqlite-user-repository.js';
 import { SystemCapabilitiesService as SystemCapabilitiesServiceClass } from './services/system-capabilities-service.js';
 import { readDeployedSha } from './lib/deployed-sha.js';
+import { createRunEnvironment } from './lib/run-identity.js';
 import { SingleUserMode, MultiUserMode } from './services/user-mode.js';
 import { SharedAccountRegistry } from './services/shared-account-registry.js';
 import { UsernameLookupService } from './services/username-lookup.js';
@@ -104,6 +114,8 @@ import { MemoService } from './services/memo-service.js';
 import { SessionOwnershipConversionService } from './services/session-ownership-conversion-service.js';
 import { ConversationCarryOver } from './services/conversation-carry-over.js';
 import { readAgentWorkerConfigDir, readEmbeddedConfigDir } from './services/claude-config-dir.js';
+import { createConversationExistenceReader } from './services/agents/conversation-existence.js';
+import { createCurrentConversationReader } from './services/agents/current-conversation.js';
 import {
   queueConversionMessage,
   sendConversionMessage,
@@ -165,6 +177,12 @@ export interface AppContext {
 
   /** Session and worker lifecycle management */
   sessionManager: SessionManager;
+
+  /**
+   * Which sessions the bootstrap config declares. The one function both the
+   * session converter and the MCP tools ask.
+   */
+  isManagedSession: IsManagedSession;
 
   /** Repository registration and management */
   repositoryManager: RepositoryManager;
@@ -259,6 +277,8 @@ export interface AppContext {
    * throws. See docs/design/bootstrap-config.md section 7.
    */
   startBootstrapSessions: (() => Promise<void>) | null;
+  /** The session keeper's life in this run; null where there can be none. */
+  managedSessions: ManagedSessions | null;
 
   /** Broadcast a message to all connected app WebSocket clients */
   broadcastToApp: (msg: AppServerMessage) => void;
@@ -419,7 +439,7 @@ function buildSessionConversion(deps: {
     findSession: async (sessionId) =>
       sessionManager.getSession(sessionId) ?? (await sessionManager.getPersistedSession(sessionId)),
     isSessionLive: (sessionId) => sessionManager.getSession(sessionId) !== undefined,
-    pauseSession: (sessionId) => sessionManager.pauseSession(sessionId),
+    pauseSession: (sessionId, options) => sessionManager.pauseSession(sessionId, 'user', undefined, options),
     resumeSession: (sessionId) => sessionManager.resumeSessionAsConversionContinuation(sessionId),
     acquireLifecycleLock: (sessionId) => sessionManager.acquireSessionLifecycleLock(sessionId),
     releaseLifecycleLock: (sessionId) => sessionManager.releaseSessionLifecycleLock(sessionId),
@@ -647,9 +667,32 @@ export async function createAppContext(
   const sandboxSettingsCheck = new SandboxSettingsCheck({ notifier: sandboxSettingsNotifier });
   worktreeService.setHookRefusalReporter(hookRefusalReporter(sandboxSettingsCheck, userRepository));
 
+  // Made only where a session keeper can be: an unexpected agent exit is held for it from here on, since
+  // the automatic resume and the session pass come before it.
+  const managedSessions =
+    serverConfig.AGENT_CONSOLE_BOOTSTRAP_FILE &&
+    !serverConfig.AGENT_CONSOLE_BOOTSTRAP_DRY_RUN &&
+    serverConfig.AUTH_MODE !== 'multi-user'
+      ? new ManagedSessions()
+      : null;
+  // False until the session pass has made the keeper.
+  const isManagedSession: IsManagedSession = (sessionId) =>
+    managedSessions?.getKeeper()?.isManagedSession(sessionId) ?? false;
+
   const sessionManager = await SessionManagerClass.create({
+    isManagedSession,
+    onStartupQuestionWaiting: (sessionId, workerId) =>
+      managedSessions?.getKeeper()?.reportStartupQuestion(sessionId, workerId),
+    onUnexpectedAgentExit: managedSessions ? (exit) => managedSessions.relay.push(exit) : undefined,
     sandboxSettingsCheck,
     userMode,
+    askCurrentConversation: createCurrentConversationReader({
+      spawnPty: (request) => userMode.spawnPty(request),
+    }),
+    askConversationExistence: createConversationExistenceReader({
+      spawnPty: (request) => userMode.spawnPty(request),
+    }),
+    runEnvironment: createRunEnvironment(),
     userRepository,
     sessionRepository,
     todoRepository,
@@ -713,8 +756,10 @@ export async function createAppContext(
   // 6.5. Create timer manager with persistence
   const timerRepository = new SqliteTimerRepository(db);
   const timerManager = new TimerManagerClass(async (timer, fire) => {
-    // A one-shot removes itself on 'delivered', 'gone' or 'unsupported' and tries again on 'retry'; an
-    // interval timer is removed on 'unsupported' only.
+    // A one-shot removes itself on 'delivered', 'gone', 'worker-removed' or 'unsupported' and tries again on
+    // 'retry'; an interval timer is removed on 'worker-removed' or 'unsupported' only. The removal check runs
+    // before any await, so it reads the session as it is at the tick.
+    if (sessionManager.isWorkerRemovedFromLiveSession(timer.sessionId, timer.workerId)) return 'worker-removed';
     try {
       const result = await sessionManager.deliverWorkerNotification(
         timer.sessionId,
@@ -733,6 +778,18 @@ export async function createAppContext(
           { timerId: timer.id, sessionId: timer.sessionId, reason: result.reason, error: result.error },
           'Failed to deliver timer notification',
         );
+      }
+      // An interval timer deleted while this tick was on its way: what the tick recorded goes with it. At
+      // shutdown the timer is not deleted (it is restored at the next start), so its tick stays.
+      if (timer.kind !== 'once' && timerManager.isDeleted(timer.id)) {
+        try {
+          await sessionManager.discardDeferredNotifications(timer.sessionId, `timer:${timer.id}`);
+        } catch (err) {
+          logger.warn(
+            { timerId: timer.id, sessionId: timer.sessionId, err },
+            'Could not discard a waiting tick of the deleted timer',
+          );
+        }
       }
       return toOnceDeliveryOutcome(result);
     } catch (err) {
@@ -955,29 +1012,150 @@ export async function createAppContext(
     bindings: bootstrapBindings,
     endpoints: inboundWebhookEndpointRepository,
   });
+  // A rejected file: there will be no keeper, so nothing is held for one.
+  if (bootstrapHandoff === null) managedSessions?.stop();
   // The session pass needs the listening server (a new agent calls the MCP server), so it is not run
   // here: `index.ts` starts it after `Bun.serve`. Null when there is nothing for it to do.
   const startBootstrapSessions =
     bootstrapHandoff === null
       ? null
-      : () =>
-          runBootstrapSessions({
+      : async () => {
+          const buildSessionDeps = () =>
+            createBootstrapSessionDeps({
+              bindings: bootstrapBindings,
+              sessionRepository,
+              sessionManager,
+              interSessionMessageService,
+              repositoryManager,
+              agentDirectory,
+              worktreeService,
+              userMode,
+              timerManager,
+              createWorktreeWithSession,
+            });
+          const records = await runBootstrapSessions({
             handoff: bootstrapHandoff,
             multiUser: serverConfig.AUTH_MODE === 'multi-user',
             // Built inside the pass's own try block, so a failure here is logged and not thrown.
-            deps: () =>
-              createBootstrapSessionDeps({
-                bindings: bootstrapBindings,
-                sessionRepository,
-                sessionManager,
-                repositoryManager,
-                agentDirectory,
-                worktreeService,
-                userMode,
-                timerManager,
-                createWorktreeWithSession,
-              }),
+            deps: buildSessionDeps,
           });
+          // What the periodic check needs is built before the keeper is made or anything is registered: a
+          // failure there leaves no keeper and lets the start-up go on.
+          let checkParts: { entries: ManagedSessionCheckDeps['entries']; ports: BootstrapSessionDeps };
+          try {
+            checkParts = { entries: bootstrapEntryPlans(bootstrapHandoff), ports: buildSessionDeps() };
+          } catch (error) {
+            logger.error(
+              { errorName: error instanceof Error ? error.name : 'unknown' },
+              'The session keeper could not be started',
+            );
+            managedSessions?.stop();
+            return;
+          }
+          managedSessions?.start(records, (managed) => {
+            const keeper = new ManagedSessionKeeper(managed, {
+              sessions: {
+                managedStartState: (sessionId, workerId) => sessionManager.managedStartState(sessionId, workerId),
+                restoreWorker: (sessionId, workerId) => sessionManager.restoreWorker(sessionId, workerId),
+                sessionExists: async (sessionId) =>
+                  (await sessionRepository.findAllSessionRefs()).some((ref) => ref.id === sessionId),
+              },
+              notices: createRestartNotices(sessionManager),
+            });
+            sessionManager.registerPauseParticipant('managed-session-keeper', {
+              suspend: (sessionId) => keeper.pauseSession(sessionId),
+              // Also called when a pause fails.
+              resume: (sessionId) => keeper.resumeSession(sessionId),
+            });
+            sessionManager.addSessionDeletedListener((sessionId) => keeper.forgetSession(sessionId));
+            let recreation: ManagedSessionRecreation | undefined;
+            const resume = new ManagedSessionResume({
+              keeper,
+              sessions: {
+                isLoaded: (sessionId) => sessionManager.managedSessionState(sessionId) !== 'not-loaded',
+                mayTouch: (sessionId) => sessionManager.mayTouchStoppedSession(sessionId),
+                findRow: (sessionId) => sessionRepository.findById(sessionId),
+                markPausedByServer: (sessionId) => sessionManager.markSessionPausedByServer(sessionId),
+                resume: (sessionId, runResumeCommand) =>
+                  sessionManager.resumeSessionPausedByServer(sessionId, runResumeCommand),
+              },
+              folder: new ManagedSessionFolder({
+                keeper,
+                sessions: {
+                  findRow: (sessionId) => sessionRepository.findById(sessionId),
+                  folderState: (sessionId) => sessionManager.managedFolderState(sessionId),
+                  pause: async (sessionId) => (await sessionManager.pauseSession(sessionId, 'server')).paused,
+                  hold: (sessionId) =>
+                    sessionManager.acquireSessionLifecycleLock(sessionId, 'folder-repair')
+                      ? () => sessionManager.releaseSessionLifecycleLock(sessionId)
+                      : null,
+                  spawnUsername: (createdBy) => sessionManager.sessionSpawnUsername(createdBy),
+                },
+                repository: (repositoryId) => repositoryManager.getRepository(repositoryId),
+                worktrees: {
+                  findObstacle: ({ repoPath, worktreePath, branch, username }) =>
+                    worktreeService.findLostWorktreeObstacle(repoPath, worktreePath, branch, username),
+                  recreate: async ({ repoPath, worktreePath, branch, username }) =>
+                    // A deletion of this folder may be under way without the session's lock yet.
+                    isDeletionInProgress(worktreePath)
+                      ? { outcome: 'not-lost' }
+                      : worktreeService.recreateLostWorktree(repoPath, worktreePath, branch, username),
+                  setUp: ({ repoPath, worktreePath, branch, username }, setupCommand) =>
+                    setUpRecreatedWorktree(
+                      { repoPath, setupCommand, worktreePath, branch, requestUsername: username },
+                      worktreeService,
+                    ),
+                },
+                notice: createFolderNotice(checkParts),
+                checkFolder: (path) => sessionManager.checkSessionFolder(path),
+                now: () => checkParts.ports.now(),
+              }),
+              checkFolder: (path) => sessionManager.checkSessionFolder(path),
+              now: () => checkParts.ports.now(),
+            });
+            const check = new ManagedSessionCheck({
+              keeper,
+              looked: () => {
+                resume.requestRun();
+                recreation?.requestRun();
+              },
+              ...checkParts,
+              sessions: {
+                managedSessionState: (sessionId) => sessionManager.managedSessionState(sessionId),
+                createWorker: (sessionId, params) => sessionManager.createWorker(sessionId, params),
+              },
+            });
+            keeper.onStop(() => check.stop());
+            keeper.onTrouble(
+              createManagedSessionTelling({
+                keeper,
+                ...checkParts,
+                todos: todoRepository,
+                serverUserId: () => userMode.authenticate(() => undefined)?.id ?? null,
+                broadcast: options?.broadcastToApp ?? (() => {}),
+              }),
+            );
+            recreation = new ManagedSessionRecreation({
+              keeper,
+              isSessionTouchable: (sessionId) => sessionManager.managedSessionState(sessionId) === 'touchable',
+              ...checkParts,
+              timers: check,
+              isWorktreeDeletionInProgress: isDeletionInProgress,
+              broadcastSession: (sessionId) => sessionManager.broadcastSession(sessionId),
+            });
+            check.start();
+            return keeper;
+          });
+          if (!managedSessions?.getKeeper()) return;
+          // Clients may hold these sessions as they were before there was a keeper: send each again.
+          for (const { sessionId } of records ?? []) {
+            if (sessionId === undefined) continue;
+            await sessionManager.broadcastSession(sessionId).catch((error: unknown) => {
+              const errorName = error instanceof Error ? error.name : 'unknown';
+              logger.warn({ sessionId, errorName }, 'Failed to send a managed session to the clients');
+            });
+          }
+        };
 
   logger.info('All services initialized');
 
@@ -987,6 +1165,7 @@ export async function createAppContext(
     workerOutputFileManager,
     sessionRepository,
     sessionManager,
+    isManagedSession,
     repositoryManager,
     notificationManager,
     systemCapabilities,
@@ -1009,6 +1188,7 @@ export async function createAppContext(
     interactiveProcessManager,
     inboundIntegration,
     startBootstrapSessions,
+    managedSessions,
     broadcastToApp: options?.broadcastToApp ?? (() => {}),
     fetchPullRequestUrl,
     findOpenPullRequest,
@@ -1157,6 +1337,8 @@ export interface CreateTestContextOptions {
    * so without it the look only ends by timing out.
    */
   conversionTrustHold?: ConversionTrustHoldSeams;
+  /** Which sessions count as declared in the bootstrap config (default: none). */
+  isManagedSession?: IsManagedSession;
   /** Callback to broadcast messages to app WebSocket clients (default: no-op). */
   broadcastToApp?: (msg: AppServerMessage) => void;
 }
@@ -1289,7 +1471,10 @@ export async function createTestContext(
   });
   worktreeService.setHookRefusalReporter(hookRefusalReporter(sandboxSettingsCheck, userRepository));
 
+  const isManagedSession: IsManagedSession = overrides?.isManagedSession ?? (() => false);
+
   const sessionManager = await SessionManagerClass.create({
+    isManagedSession,
     sandboxSettingsCheck,
     userMode,
     userRepository,
@@ -1448,6 +1633,7 @@ export async function createTestContext(
     workerOutputFileManager,
     sessionRepository,
     sessionManager,
+    isManagedSession,
     repositoryManager,
     notificationManager,
     systemCapabilities,
@@ -1470,6 +1656,7 @@ export async function createTestContext(
     interactiveProcessManager,
     inboundIntegration,
     startBootstrapSessions: null,
+    managedSessions: null,
     broadcastToApp: overrides?.broadcastToApp ?? (() => {}),
     fetchPullRequestUrl,
     findOpenPullRequest,
@@ -1515,11 +1702,20 @@ export async function createTestContext(
 export async function shutdownAppContext(
   context: AppContext,
 ): Promise<void> {
+  // Before anything else: no managed agent is started while the server goes down.
+  context.managedSessions?.stop();
   // Stops the reply watches. First, so the disposals below broadcast no count change.
   context.conversionPrepareState.dispose();
   // Ends the held conversion messages (their rows are kept, their timers and output listeners stop), the
   // notification outbox retry timers and the readiness waits still in flight. First, before teardown below.
   context.sessionManager.dispose();
+  // The process ids in the database end with this server. First among the teardown steps that wait, so a
+  // service manager that runs out of patience later in the shutdown has not cut this one off.
+  try {
+    await context.sessionManager.persistSessionsForShutdown();
+  } catch (err) {
+    logger.error({ err }, 'Failed to save sessions at shutdown');
+  }
 
   // Dispose timer manager, conditional wakeup manager, interactive process manager, and branch watcher
   context.timerManager.disposeAll();

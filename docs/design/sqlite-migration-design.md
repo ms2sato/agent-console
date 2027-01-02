@@ -257,8 +257,8 @@ async function initializeDatabase() {
 
   if (pending.length > 0) {
     // Auto backup before migration
-    const backupPath = `${dbPath}.backup-${Date.now()}`
-    fs.copyFileSync(dbPath, backupPath)
+    // VACUUM INTO, never a file copy: see Journal Mode: WAL
+    const backupPath = await backupDatabaseFile(db, dbPath, fromVersion, toVersion)
     logger.info(`Database backed up to ${backupPath}`)
 
     // Apply migrations
@@ -318,7 +318,7 @@ async function migrateFromJson() {
 
 - **Single database file**: `~/.agent-console/data.db`
 - **ACID transactions**: Atomic operations across tables
-- **Simplified backup**: Single file to backup
+- **Simplified backup**: One database, backed up with SQLite's own tools (see [Journal Mode: WAL](#journal-mode-wal))
 - **Query flexibility**: JOIN across sessions and workers
 
 ## Database Schema
@@ -393,6 +393,27 @@ SQLite does not create an index on the child side of a foreign key. Without one,
 ### Datetime columns: ISO 8601 CHECK constraint
 
 Every datetime column created through `addDatetime` (`packages/server/src/database/schema-helpers.ts`) is TEXT with `CHECK (col IS NULL OR col GLOB ISO8601_GLOB_PATTERN)`. The pattern uses a `[0-9]` digit class in every numeric position, because SQLite GLOB `?` would accept any character (for example `2024-XX-01T00:00:00Z`). Existing tables keep the looser CHECK they were created with until their next rebuild; fresh databases and the v43 pre-flight query (`connection.ts`, same constant) use the tight one.
+
+## Locks Held by Other Processes
+
+Every connection to the database is opened by one helper in `packages/server/src/database/connection.ts`, which sets `PRAGMA busy_timeout` to `DATABASE_BUSY_TIMEOUT_MS` (2000, not configurable) before any other statement. `packages/server/src/database/sqlite-lock-handling.ts` wraps the Kysely driver around it.
+
+- **Wait.** A statement blocked by another process's lock waits for up to 2 seconds, then fails with an `SQLITE_BUSY*` code and a message saying that another process holds the database.
+- **The server stands still while it waits.** `bun:sqlite` is synchronous, so nothing else runs for up to 2 seconds per blocked statement. A statement of 200 ms or more logs one warning with its duration and first keyword, never its SQL text or parameters.
+- **Reads and writes.** In WAL mode another process that only reads blocks neither the server's reads nor its writes. Another process that writes blocks the server's writes. Where the database is not in WAL mode, a reader blocks writes too.
+- **Transactions** begin with `BEGIN IMMEDIATE`. A deferred transaction that reads and then writes fails at once against another writer, without waiting.
+- **Backups.** The wait does not make writes succeed during a long write lock. A backup of the running database is taken with SQLite itself (`.backup` or `VACUUM INTO`), never by copying `data.db`. Operator steps: [multi-user setup guide](../multi-user-setup-guide.md#reading-or-backing-up-datadb-while-the-server-runs).
+
+## Journal Mode: WAL
+
+- **Switching on.** The helper that opens a database sets `PRAGMA journal_mode = WAL` right after `busy_timeout`, for a file database, and reads the returned value. `:memory:` is not asked. One info line `database_journal_mode` says the mode is `wal`. If another process holds a lock past the retries, or SQLite answers another mode, one warn line says which mode is in use and the server runs as before. Any other error from the switch fails the start, with the start-up text for its code.
+- **SQLite version.** Below 3.51.3 the mode is not switched, and the warn line says `reason: 'sqlite_version'`.
+- **Left alone.** `synchronous`, the auto-checkpoint and the page size are not set.
+- **The backup before a migration.** `VACUUM INTO` writes it on the server's own connection to a temporary name beside the target, which is then renamed; a failure leaves no file and the migration does not run. The temporary file is created first with `data.db`'s permission bits. It is one consistent snapshot, and it is never run inside a transaction. `VACUUM INTO` may renumber implicit rowids; only `deferred_worker_notifications` orders by them, it keeps its relative order, and no rowid value is stored.
+- **Only SQLite opens `data.db` in the server process.** Closing any descriptor of a file releases all of the process's locks on it, after which another tool can remove `-wal` under the running server.
+- **Read-only files.** A start that cannot write to `data.db`, `data.db-wal` or `data.db-shm` says so in its own failure text.
+- **JSON migration.** Where a failed migration from JSON removes `data.db`, it removes the two side files too.
+- **Known limits.** The file viewer and the diff view read files in the server process: in a session whose folder contains the data directory, opening `data.db` there releases the server's locks on it ([#2657](https://github.com/ms2sato/agent-console/issues/2657)). A database too damaged to be read fully cannot be backed up this way, and the migration stops. A process killed during a backup leaves its unfinished `.tmp` file, which nothing removes.
 
 ## Challenges and Considerations
 

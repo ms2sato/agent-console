@@ -201,6 +201,7 @@ describe('Boundary: resolving an agent-created TODO notifies the creating embedd
     mcpApp.route(
       '',
       createMcpApp({
+        isManagedSession: () => false,
         sessionManager,
         repositoryManager: await RepositoryManager.create({ jobQueue }),
         agentManager,

@@ -31,6 +31,7 @@ export * from './utils/embedded-agent-sandbox-settings.js';
 export * from './utils/sandbox-settings-text.js';
 export * from './utils/embedded-agent-sandbox-hardening.js';
 export * from './utils/bash-permission-matcher.js';
+export * from './utils/session-validation.js';
 export * from './schemas/index.js';
 export * from './constants/index.js';
 export * from './schema-version.gen.js';

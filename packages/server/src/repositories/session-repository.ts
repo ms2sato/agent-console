@@ -1,5 +1,5 @@
 import type { Kysely } from 'kysely';
-import type { PersistedSession } from './persisted-types.js';
+import type { PauseOrigin, PersistedSession, SessionPause } from './persisted-types.js';
 import type { Database } from '../database/schema.js';
 
 /**
@@ -11,10 +11,11 @@ import type { Database } from '../database/schema.js';
  * - initialPrompt: Update initial prompt
  * - locationPath: Update session location path
  * - worktreeId: Update worktree ID (only valid for worktree sessions)
- * - pausedAt: Update paused timestamp
+ * - pause: Write the pause time and who paused together, or null to clear both
  * - recoveryState: Update session recovery state
  * - orphanedAt: Update orphaned timestamp
  * - orphanedReason: Update orphaned reason code
+ * - parentSessionId / parentWorkerId: Update the link to the parent session
  *
  * Every implementation of SessionRepository.update() must handle every field
  * in this interface. Each repository's test suite includes a fixture typed
@@ -29,13 +30,15 @@ export interface SessionUpdateFields {
   initialPrompt?: string | null;
   locationPath?: string;
   worktreeId?: string;
-  pausedAt?: string | null;
+  pause?: SessionPause | null;
   /** Session recovery state. See docs/design/session-data-path.md. */
   recoveryState?: 'healthy' | 'orphaned';
   /** Unix epoch ms when marked orphaned. Null to clear. */
   orphanedAt?: number | null;
   /** Machine-readable orphan reason code. Null to clear. */
   orphanedReason?: string | null;
+  parentSessionId?: string;
+  parentWorkerId?: string;
 }
 
 /**
@@ -101,12 +104,30 @@ export interface SessionRepository {
    * Update specific fields of a session without replacing the entire session.
    * Only supports fields defined in SessionUpdateFields:
    * - serverPid, title, initialPrompt, locationPath, worktreeId,
-   *   pausedAt, recoveryState, orphanedAt, orphanedReason
+   *   pause, recoveryState, orphanedAt, orphanedReason, parentSessionId,
+   *   parentWorkerId
    * @param id - The session ID to update
    * @param updates - Fields to update (must be from SessionUpdateFields)
    * @returns true if session was found and updated, false if not found
    */
   update(id: string, updates: SessionUpdateFields): Promise<boolean>;
+
+  /**
+   * For a resume that is rolled back: leave the row without an owner
+   * (`serverPid` null) and write `pause`, unless the row holds a pause other
+   * than the one with `foundPausedAt`. That one was made meanwhile and keeps
+   * its time and origin. The comparison and the write are one operation.
+   *
+   * @param foundPausedAt - The pause time the resume found, null if it found none
+   * @returns False if there is no such session
+   */
+  restorePause(id: string, foundPausedAt: string | null, pause: SessionPause): Promise<boolean>;
+
+  /**
+   * Change who paused a session, only while its row still holds the pause made at `pausedAt`. Nothing else
+   * of the pause changes. False when no row holds that pause.
+   */
+  setPauseOrigin(id: string, pausedAt: string, origin: PauseOrigin): Promise<boolean>;
 
   /**
    * Find all paused sessions (those with serverPid = null).

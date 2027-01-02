@@ -49,7 +49,7 @@ const HEAVY_GIT_TIMEOUT_MS = 120000;
  * (which would leave `process.env`'s own value untouched). See `gitExec`'s
  * elevated-branch call site for the full reasoning (CodeRabbit MAJOR, #2364).
  */
-const GIT_UNSET_LOCATION_ENV: Record<string, string | undefined> = Object.fromEntries(
+export const GIT_UNSET_LOCATION_ENV: Record<string, string | undefined> = Object.fromEntries(
   GIT_LOCATION_ENV_VARS.map((key) => [key, undefined]),
 );
 
@@ -363,6 +363,16 @@ export async function listLocalBranches(
   } catch {
     return [];
   }
+}
+
+/**
+ * List local branches, throwing when they cannot be read, so that a failed read
+ * is not mistaken for a repository without branches. `lstrip=2` keeps the branch
+ * name even when a tag has the same name.
+ */
+export async function listLocalBranchesOrThrow(cwd: string): Promise<string[]> {
+  const output = await git(['branch', '--format=%(refname:lstrip=2)'], cwd);
+  return output.split('\n').filter(Boolean);
 }
 
 /**

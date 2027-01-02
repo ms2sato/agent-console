@@ -325,8 +325,6 @@ describe('migration v43 (sessions ISO8601 CHECK restoration)', () => {
     await db.destroy();
   });
 
-  // Polarity (Task 4 #5): removing the `backupDatabaseFile(...)` call
-  // fails this test's backup-file-exists assertion.
   it('aborts the migration when pre-existing rows carry non-ISO8601 timestamps, leaving the schema untouched', async () => {
     const db = seedV42Database();
     await insertSession(db, {
@@ -335,23 +333,10 @@ describe('migration v43 (sessions ISO8601 CHECK restoration)', () => {
       updated_at: '2024-01-01T00:00:00.000Z',
     });
 
-    const dbPath = `${TEST_CONFIG_DIR}/agentconsole.db`;
-    setupMemfs({
-      [dbPath]: 'irrelevant',
-    });
-
-    // Derive the expected backup-filename version from the seeded db's own
-    // PRAGMA user_version rather than hardcoding it: this way, if
-    // migrateToV43's `backupDatabaseFile(dbPath, <fromVersion>, 43)` call
-    // ever drifts from the fixture's actual pre-migration version (e.g. a
-    // rebase onto a branch where v42 exists and the dispatcher runs
-    // v41 -> v42 -> v43, so the real pre-v43 version is 42), this test fails
-    // loudly on the mismatch instead of silently passing against a filename
-    // nobody actually produces.
     const preMigrationVersionRes = await sql<{ user_version: number }>`PRAGMA user_version`.execute(db);
     const fromVersion = preMigrationVersionRes.rows[0]?.user_version;
 
-    await expect(migrateToV43(db, dbPath)).rejects.toThrow(/1 sessions row\(s\)/);
+    await expect(migrateToV43(db)).rejects.toThrow(/1 sessions row\(s\)/);
 
     const versionRes = await sql<{ user_version: number }>`PRAGMA user_version`.execute(db);
     expect(versionRes.rows[0]?.user_version).toBe(fromVersion);
@@ -360,13 +345,6 @@ describe('migration v43 (sessions ISO8601 CHECK restoration)', () => {
       SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'
     `.execute(db);
     expect(tblRes.rows[0]?.sql ?? '').not.toContain('iso8601');
-
-    // The pre-flight backup still happened, since it runs BEFORE the
-    // pre-flight data check (same ordering rationale as v19: a backup exists
-    // even on abort).
-    const dirEntries = await fsPromises.readdir(TEST_CONFIG_DIR);
-    const backups = dirEntries.filter((name) => name.startsWith(`agentconsole.db.bak.v${fromVersion}-to-v43.`));
-    expect(backups).toHaveLength(1);
 
     await db.destroy();
   });
@@ -572,7 +550,8 @@ describe('migration v43 (sessions ISO8601 CHECK restoration)', () => {
     await migrateToV43(db);
 
     const rowsAfter = await db.selectFrom('sessions').selectAll().orderBy('id').execute();
-    expect(rowsAfter).toEqual(rowsBefore);
+    // v43 has no later columns, so the rows are compared as they are.
+    expect<unknown>(rowsAfter).toEqual(rowsBefore);
 
     await db.destroy();
   });
@@ -600,10 +579,8 @@ describe('migration v43 (sessions ISO8601 CHECK restoration)', () => {
     expect(versionRes.rows[0]?.user_version).toBe(LATEST_SCHEMA_VERSION);
   });
 
-  // Polarity (Task 4 #5): removing the `backupDatabaseFile(...)` call in
-  // migrateToV43 fails both tests in this block (no backup file is written,
-  // and the copy-failure abort test's `rejects.toThrow('disk full')`
-  // assertion has nothing to reject against since copyFile is never called).
+  // SQLite writes the backup on the real disk, so a backup that succeeds is
+  // covered by the real-fs start-up test (connection-real-fs.test.ts).
   //
   // Task 4 #3 note (moving the pre-flight data check outside the
   // transaction): tried and reverted. All 13 tests in this file still pass
@@ -615,43 +592,7 @@ describe('migration v43 (sessions ISO8601 CHECK restoration)', () => {
   // between the two statements, which the AC itself said may be an
   // acceptable "hard to observe" outcome.
   describe('pre-flight database backup', () => {
-    it('takes a backup before migrating and proceeds with migration', async () => {
-      const dbPath = `${TEST_CONFIG_DIR}/agentconsole.db`;
-      const fakeDbBytes = 'SQLITE format 3 -pretend-db-content';
-      setupMemfs({
-        [dbPath]: fakeDbBytes,
-      });
-
-      const db = seedV42Database();
-      await insertSession(db, { id: 'sess-backup' });
-
-      // Derive the expected backup-filename version from the seeded db's
-      // own PRAGMA user_version rather than hardcoding it -- see the
-      // matching comment in the pre-flight-abort test above for why.
-      const preMigrationVersionRes = await sql<{ user_version: number }>`PRAGMA user_version`.execute(db);
-      const fromVersion = preMigrationVersionRes.rows[0]?.user_version;
-
-      await migrateToV43(db, dbPath);
-
-      const versionRes = await sql<{ user_version: number }>`PRAGMA user_version`.execute(db);
-      expect(versionRes.rows[0]?.user_version).toBe(43);
-
-      const dirEntries = await fsPromises.readdir(TEST_CONFIG_DIR);
-      const backups = dirEntries.filter((name) => name.startsWith(`agentconsole.db.bak.v${fromVersion}-to-v43.`));
-      expect(backups).toHaveLength(1);
-
-      const backupName = backups[0];
-      expect(backupName).toMatch(
-        new RegExp(`^agentconsole\\.db\\.bak\\.v${fromVersion}-to-v43\\.\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-\\d{3}Z$`)
-      );
-
-      const backupContent = await fsPromises.readFile(`${TEST_CONFIG_DIR}/${backupName}`, 'utf-8');
-      expect(backupContent).toBe(fakeDbBytes);
-
-      await db.destroy();
-    });
-
-    it('aborts the migration when the backup copy fails', async () => {
+    it('aborts the migration when the backup fails', async () => {
       const dbPath = `${TEST_CONFIG_DIR}/agentconsole.db`;
       setupMemfs({
         [dbPath]: 'irrelevant',
@@ -660,7 +601,7 @@ describe('migration v43 (sessions ISO8601 CHECK restoration)', () => {
       const db = seedV42Database();
       await insertSession(db, { id: 'sess-copyfail' });
 
-      const copySpy = spyOn(fsPromises, 'copyFile').mockImplementation(() => {
+      const openSpy = spyOn(fsPromises, 'open').mockImplementation(() => {
         return Promise.reject(new Error('disk full'));
       });
 
@@ -675,7 +616,7 @@ describe('migration v43 (sessions ISO8601 CHECK restoration)', () => {
         `.execute(db);
         expect(tblRes.rows[0]?.sql ?? '').not.toContain('iso8601');
       } finally {
-        copySpy.mockRestore();
+        openSpy.mockRestore();
       }
 
       await db.destroy();
@@ -685,16 +626,16 @@ describe('migration v43 (sessions ISO8601 CHECK restoration)', () => {
       const db = seedV42Database();
       await insertSession(db, { id: 'sess-mem' });
 
-      const copySpy = spyOn(fsPromises, 'copyFile');
+      const openSpy = spyOn(fsPromises, 'open');
 
       try {
         await migrateToV43(db, ':memory:');
-        expect(copySpy).not.toHaveBeenCalled();
+        expect(openSpy).not.toHaveBeenCalled();
 
         const versionRes = await sql<{ user_version: number }>`PRAGMA user_version`.execute(db);
         expect(versionRes.rows[0]?.user_version).toBe(43);
       } finally {
-        copySpy.mockRestore();
+        openSpy.mockRestore();
       }
 
       await db.destroy();

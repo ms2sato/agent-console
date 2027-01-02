@@ -36,7 +36,7 @@ function makeDeps(overrides: Partial<ConversionMessageQueueDeps> = {}) {
     },
     deliverWorkerNotification: async (...args) => {
       notified.push(args);
-      return { ok: true, deferred: true };
+      return { ok: true, deferred: 'paused' };
     },
     discardDeferredNotifications: async (sessionId, sourceId) => {
       discarded.push([sessionId, sourceId]);
@@ -246,9 +246,9 @@ describe('sendConversionMessage', () => {
     expect(submitted).toBe(1);
   });
 
-  it('with requireRunning, a message that was only deferred is withdrawn and rejected', async () => {
+  it.each(['paused', 'held'] as const)('with requireRunning, a message deferred as %s is withdrawn and rejected', async (deferred) => {
     const { deps, discarded, removedFiles } = senderDeps({
-      deliverWorkerNotification: async () => ({ ok: true, deferred: true }),
+      deliverWorkerNotification: async () => ({ ok: true, deferred }),
     });
 
     await expect(
@@ -261,7 +261,7 @@ describe('sendConversionMessage', () => {
   it('without requireRunning, a paused session keeps the message', async () => {
     const { deps, discarded } = senderDeps({
       getLiveResolver: () => null,
-      deliverWorkerNotification: async () => ({ ok: true, deferred: true }),
+      deliverWorkerNotification: async () => ({ ok: true, deferred: 'paused' }),
     });
 
     await sendConversionMessage(deps, 'session-1', 'w-1', 'c', { requireRunning: false }).stored;
@@ -292,7 +292,7 @@ describe('queueConversionMessage and the hold of the completion message', () => 
   it('stores a row that the resume recognises as the conversion message and holds', async () => {
     const session = await createSession();
     const workerId = workerOfType(session, 'agent').id;
-    await h.manager.pauseSession(session.id);
+    await h.manager.pauseSession(session.id, 'user');
     const messages = new InterSessionMessageService();
 
     await queueConversionMessage(

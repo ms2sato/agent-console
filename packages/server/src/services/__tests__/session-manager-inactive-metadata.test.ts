@@ -99,7 +99,7 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
       agentId: 'claude-code',
       title: 'old title',
     });
-    expect(await manager.pauseSession(session.id)).toEqual({ paused: true });
+    expect(await manager.pauseSession(session.id, 'user')).toEqual({ paused: true });
     return { manager, sessionId: session.id };
   }
 
@@ -229,7 +229,7 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
 
       expect(await manager.resumeSession(sessionId)).not.toBeNull();
       const save = holdReturnOfPauseSave();
-      const pausing = manager.pauseSession(sessionId);
+      const pausing = manager.pauseSession(sessionId, 'user');
       await save.committed;
       const pausedAt = (await sessionRow(sessionId))?.paused_at;
       expect(pausedAt).toBeString();
@@ -388,5 +388,76 @@ describe('SessionManager: metadata writes of a session that is not in memory', (
     expect((await writing).success).toBe(true);
 
     expect(recorded.diffUpdates).toEqual([diffWorkers[0].id]);
+  });
+
+  describe('setParentLink', () => {
+    const link = { parentSessionId: 'new-parent', parentWorkerId: 'new-parent-worker' };
+    const columns = { parent_session_id: 'new-parent', parent_worker_id: 'new-parent-worker' };
+
+    it('writes the row of a paused session without bringing it into memory', async () => {
+      const { manager, sessionId } = await createPausedSession();
+
+      expect(await manager.setParentLink(sessionId, link)).toBe(true);
+
+      expect(await sessionRow(sessionId)).toMatchObject({ ...columns, server_pid: null });
+      expect(manager.getSession(sessionId)).toBeUndefined();
+    });
+
+    it('writes the row, memory and a broadcast of a running session', async () => {
+      const { manager, sessionId } = await createPausedSession();
+      expect(await manager.resumeSession(sessionId)).not.toBeNull();
+      const recorded = recordCallbacks(manager);
+
+      expect(await manager.setParentLink(sessionId, link)).toBe(true);
+
+      expect(await sessionRow(sessionId)).toMatchObject(columns);
+      expect(manager.getSession(sessionId)).toMatchObject(link);
+      expect(recorded.updated).toHaveLength(1);
+    });
+
+    it('keeps a link written across a resume through the next save from memory', async () => {
+      const { manager, sessionId } = await createPausedSession();
+      const update = sessionRepository.update.bind(sessionRepository);
+      sessionRepository.update = async (id, updates) => {
+        // The resume reads the row before this write reaches it.
+        expect(await manager.resumeSession(id)).not.toBeNull();
+        return update(id, updates);
+      };
+
+      expect(await manager.setParentLink(sessionId, link)).toBe(true);
+
+      expect(manager.getSession(sessionId)).toMatchObject(link);
+      expect(await sessionRow(sessionId)).toMatchObject(columns);
+    });
+
+    it('writes nothing while a resume of the session is in progress', async () => {
+      const { manager, sessionId, resuming, finish } = await startHeldResume();
+
+      expect(await manager.setParentLink(sessionId, link)).toBe(false);
+
+      expect((await sessionRow(sessionId))?.parent_session_id).toBeNull();
+      finish();
+      await resuming;
+    });
+
+    it('answers false for a session that does not exist', async () => {
+      const { manager } = await createPausedSession();
+
+      expect(await manager.setParentLink('no-such-session', link)).toBe(false);
+    });
+
+    it('puts memory back when the save of a running session fails', async () => {
+      const { manager, sessionId } = await createPausedSession();
+      expect(await manager.resumeSession(sessionId)).not.toBeNull();
+      const recorded = recordCallbacks(manager);
+      sessionRepository.save = async () => {
+        throw new Error('disk full');
+      };
+
+      await expect(manager.setParentLink(sessionId, link)).rejects.toThrow('disk full');
+
+      expect(manager.getSession(sessionId)?.parentSessionId).toBeUndefined();
+      expect(recorded.updated).toEqual([]);
+    });
   });
 });

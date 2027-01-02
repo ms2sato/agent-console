@@ -74,6 +74,7 @@ describe('create_bookmark', () => {
     broadcastToApp?: (msg: AppServerMessage) => void;
   }): Promise<void> {
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,
@@ -445,6 +446,7 @@ describe('create_bookmark', () => {
         delete: bookmarkRepository.delete.bind(bookmarkRepository),
       };
       const mcpApp = createMcpApp({
+        isManagedSession: () => false,
         sessionManager,
         repositoryManager,
         agentManager,

@@ -227,9 +227,42 @@ A terminal agent's new conversation id is installed on the worker only once the 
 
 Limits:
 
-- A restart that never ends keeps the worker refusing restarts (409) and keeps an attach waiting until the server restarts. Deleting the worker and adding a new one still works; if the stuck restart ends later, it can put the deleted worker back. Bounding the restart steps is [#2490](https://github.com/ms2sato/agent-console/issues/2490).
+- A restart that never ends keeps the worker refusing restarts (409) and keeps an attach waiting until the server restarts. Deleting the worker and adding a new one still works; if the stuck restart ends later, it does not put the deleted worker back, except in the pause-and-resume case under [One activation at a time](#one-activation-at-a-time). Bounding the restart steps is [#2490](https://github.com/ms2sato/agent-console/issues/2490).
 - In multi-user mode, an attach stopped at the spawn after it wrote its MCP token file may leave that file holding a revoked token (the server logs a warning). With `AGENT_CONSOLE_MCP_AUTH=warn` the worker is tokenless until its next restart; with `enforce` its MCP calls get 401 until restart. The same can happen, without that warning, when the attach's own write fails part-way after the restart wrote the file.
-- Two concurrent attaches of one worker can still spawn twice ([#2491](https://github.com/ms2sato/agent-console/issues/2491)).
+
+#### Restarting one other session's agent (`restart_agent`)
+
+A parent session repairs a child whose agent process is alive but makes no progress. `restart_agent({ sessionId, fromSessionId?, workerId? })` restarts one terminal agent worker of another session; it continues its conversation if it had one.
+
+- **Which worker**: `workerId`, or the session's only terminal agent worker. None, or two or more without `workerId` (the error lists their ids), or a `workerId` of another worker type, is an error.
+- **Who may call**: the sequence of `pause_session` / `resume_session` ([session-pause-resume.md](session-pause-resume.md), MCP Surface): the target is found, the caller's identity owns it, the caller session exists, and the caller is its parent or a designated Orchestrator of its repository. A caller naming its own session is refused.
+- **Refused with nothing killed, written or queued**: a paused or pausing target; a worker that is not a terminal agent; a target that is `asking` (a restart would lose the question); a restart already in progress.
+- A session declared in the bootstrap config is not refused: it neither disappears nor rests.
+- **Operation**: the restart of the bulk tool (startup preference `system`): it continues the conversation when there is one, delivers an initial prompt that was never delivered, and changes neither agent nor branch.
+- **Keeper** ([bootstrap-config.md](bootstrap-config.md) section 8): this restart is not an exit for the keeper (no count, no `prompts.onRestart`). A series that was waiting to start ends as after any successful start; a series that had given up stays given up.
+- A call during the keeper's own start of the same worker succeeds: the keeper's start gives way, or its terminal is replaced. One terminal is left.
+- No rate limit. Each accepted call logs `agent_worker_restart_requested` with the caller session id, the target session id and the worker id.
+- **Answer**: `{ sessionId, workerId, outcome: 'restarted', message }`.
+
+Decision table (`owner-confirmed 2027-01-01`):
+
+| Operation | MCP | Embedded-visible | UI | REST |
+|---|---|---|---|---|
+| restart (bulk) | do: `restart_all_agents` | do: same tool | do: sidebar restart-all | not here: no bulk route |
+| restartOne, terminal agent | do: `restart_agent` | do: shared MCP endpoint, `restart_agent`, same rules | do: existing: "Restart Session" in the session settings menu (the first agent or embedded-agent worker) and the terminal's restart and error recovery (the first agent worker); neither restarts a selected worker | do: `POST /api/sessions/:sessionId/workers/:workerId/restart` |
+| restartOne, embedded-agent worker | not here: it has no terminal that hangs | not here: same | do: existing | do: existing |
+| restartOne while the target is `asking` | not here: refused, a person is needed | not here: same | do: existing, a person sees the screen | do: existing, a REST caller is treated as a person |
+| restartOne of the caller itself | not here: refused | not here: refused | not here: a person is not a session | not here: a REST caller is treated as a person |
+
+Known limits of `restart_agent`:
+
+- An `asking` agent needs a person.
+- `asking` is checked before the restart begins: a question that appears while the restart is starting is lost.
+- The keeper's give-up state is not reset.
+- The end of the old process is not confirmed. Where the server owns the processes, the forced end is sent to every process seen before the kill; a failed read of the process tree (logged as a warning) or a process started after it can outlive the restart.
+- A message delivered to the agent shortly before the restart may not have been processed.
+- An agent that had its first prompt typed but had written no conversation yet starts fresh, without that prompt; send it again.
+- When the keeper's start has already spawned and not yet returned, the keeper's `onRestart` notice is still sent, once, although a person or a parent asked for the restart.
 
 #### Surfaces: worker name
 
@@ -288,6 +321,59 @@ interface CreateWorkerResponse {
   worker: Worker;
 }
 ```
+
+## Session validation (Maintenance page)
+
+`GET /api/sessions/validate` (`SessionValidationService`) checks every persisted
+session and reports findings. The Maintenance page lists them.
+
+### The three checks
+
+| Finding | Applies to | Condition |
+|---------|------------|-----------|
+| `directory_not_found` | every session | `stat` of `locationPath` fails with `ENOENT` / `ENOTDIR`, or the path is not a directory |
+| `not_git_repository` | worktree sessions | access to `locationPath/.git` fails with `ENOENT` / `ENOTDIR` |
+| `branch_not_found` | worktree sessions | the session's branch (`worktreeId`) is not among the local branches of the session's repository |
+
+A finding of the first two ends the checks for that session.
+
+**Where the branch is read.** In the source repository (`repository.path`),
+never in the session's worktree. The local branches are read once per
+repository per run, with a read that throws on failure.
+
+**A check that could not run gives no finding.** This covers: a failed branch
+read, a repository that is not registered (no `branch_not_found`), and a
+directory or `.git` check failing with any error other than `ENOENT` /
+`ENOTDIR` (for example `EACCES`; the remaining directory-dependent checks are
+skipped, the branch check still runs). The server writes one warn log per
+repository per run for the branch check, and a warn log with the session id and
+error code for the file system checks.
+
+### Which findings allow force-delete
+
+`allowsForceDelete(issues)` (`packages/shared/src/utils/session-validation.ts`,
+used by the server and the client) is true only when the findings contain
+`directory_not_found` or `not_git_repository`. A branch finding is information
+only: the normal delete is the way to remove such a session.
+
+`DELETE /api/sessions/:id/invalid` validates that session again and answers
+409 "This session is not invalid. Use the normal delete." when
+`allowsForceDelete` is false, including when a check could not run or the
+persisted row cannot be read. The session is not touched. The normal
+`DELETE /api/sessions/:id` also handles an unreadable row.
+
+### Surfaces
+
+| Operation | Maintenance page | REST | MCP |
+|---|---|---|---|
+| List findings | do: all findings | do: `GET /api/sessions/validate` | not here: no tool |
+| Force-delete a session with a directory finding | do: per row and bulk | do: `DELETE /:id/invalid`, re-checked | not here: `close_session` / `remove_worktree` are the tools |
+| Force-delete on a branch finding only | not here: information only; the normal delete is the way | not here: 409 | not here: no tool |
+| Report a check that could not run | not here: no finding | not here: a new wire value is not needed now | not here: no tool |
+
+"Directory finding" means `directory_not_found` or `not_git_repository`.
+Maintenance page column: owner-confirmed 2026-12-28. A change to it needs the
+owner's confirmation first.
 
 ## Session Memo
 
@@ -399,20 +485,215 @@ The agent's command is **never** passed as that shell's argv. Once the
 `WorkerManager` types it into the already-alive shell:
 `worker.pty.write(worker.pendingCommand + '\r')` (`worker-manager.ts` L984).
 
-**Consequence:** an interactive shell survives its own "command not found"
-rather than exiting, so no `commandTemplate` content can cause an
-immediate PTY exit 127. An immediate, pre-sentinel exit 127 is the wrapper
-/ login-shell chain itself failing to start -- a different binary, and a
-different remedy, than a bad agent command. By shape: a **pre-sentinel**
-127 points at `$SHELL`, the login-shell init, or the elevation path; a
-**post-sentinel** "command not found" points at the `commandTemplate`
-itself or `PATH` inside the user's own shell.
+**The shell ends with the agent.** `withExitAfterAgent`
+(`sentinel-spawn-command.ts`) types `<command>; exit`, so the shell ends with
+the status of the agent's command and the PTY exits. The form needs no
+knowledge of which shell it is. It is applied only to a plain single line: not
+empty after trimming, no newline, no `#` anywhere, and the trimmed text does
+not end with `;`, `&`, `|` or a backslash. Any other command is typed exactly
+as it is, one info line says so (`sessionId`, `workerId`, no command text), and
+that agent's exit is not noticed. The suffix never keeps an agent from
+starting.
+
+**Consequence for exit 127.** A missing agent command now ends the terminal
+with 127 too, when the command gets the suffix. The synthesized
+`internal-agent-spawn-failed` message therefore names both suspects, the
+agent's own command first and the spawn shell second. A 127 before the sentinel
+can only be the spawn chain itself (`$SHELL`, the login-shell init, or the
+elevation path).
 
 See also: [Login-Shell Sentinel](../glossary.md#login-shell-sentinel),
-`scripts/smoke/check-exit-127-diagnostic.ts`, and Issue #1294 -- which
-established this by three experiments and a source read, disproving that
-same Issue's own original AC premise ("a bad `commandTemplate` causes an
-immediate PTY exit 127").
+`scripts/smoke/check-exit-127-diagnostic.ts`, and Issue #1294.
+
+### Reading the screen for `asking`
+
+A terminal program repaints only the cells that changed, so a dialog that is on the screen can be absent from the end of the output stream. The asking patterns are therefore matched against the screen, not the stream.
+
+- **Screen model.** An agent terminal worker whose agent has asking patterns holds one terminal model (`@xterm/headless`, the version the client locks, no scrollback), owned by its activity detector. It is made at activation with the terminal's size, resized wherever the terminal is resized, and disposed wherever the detector is disposed: when the terminal ends (exit, pause, delete, restart, shutdown). Other workers have none.
+- **What is read.** The 12 rows ending at the last non-empty row of the screen. A row that the terminal wrapped is joined to the row before it, so one pattern matches a question that wraps; real lines are separated by a newline, and trailing spaces are cut at the end of a line only. A wide (two-column) character that did not fit at the end of a wrapped row can leave a space at the join, so a custom pattern that spans that point can miss the question; this never produces a false `asking`. The count is one constant: the recorded dialogs of the built-in agent match within the last 6 rows, and a small window lets old text leave.
+- **What the built-in agent's patterns are.** The signs of the CLI's menu (its footer, the cursor on a numbered option, the option texts of the start-up question), not the wording of a question: a pattern must match something only a dialog draws, and a sentence an answer can contain is not a pattern. Known limits: a dialog of a CLI version that draws none of these signs reads `idle`, and an answer that shows one of them within the rows read still reads `asking`. The test recordings are of Claude Code 2.1.358 and are made again when the CLI's menu changes. A custom agent's patterns are its own.
+- **When.** 300 ms after output with visible text, as before. Writes to the model are queued; the check waits for the queued writes before it reads, not once per chunk.
+- **How `asking` ends.** No pattern matches in those rows any more, or the terminal's process has ended (the worker then reads `idle`). There is no timer, and no key press clears what is read. Enter and Esc still move the state to `idle` at once; if the dialog is still on the screen at the next check, it is `asking` again. Enter and Esc also schedule such a check themselves, so a key that leaves the dialog up with nothing new printed does not leave the worker `idle`.
+- **`active` and `idle`** timing stays on the output stream.
+- **Full write buffer.** The library throws from `write` once more than 50 MB of writes are pending; the detector catches it and that chunk is missing from the screen until the program repaints.
+
+### Noticing that the agent ended
+
+`pty.onExit` is the only signal. On an exit of an agent worker that no managed
+stop caused (pause, delete, restart, worker removal and server shutdown are
+managed):
+
+- One warn line, `Agent worker exited`, is logged. It is a contract for log
+  watchers: fields `event: 'agent_worker_exited'`, `sessionId`, `workerId`,
+  `agentId`, `exitCode`, `signal`, and no path, title or command. The `Worker
+  exited` line stays. A person typing `exit` in the terminal produces the same
+  line.
+- The session is persisted, so `workers.pid` is NULL for that worker.
+- Clients get `activated: false` through the session-updated broadcast, and the
+  MCP tools `get_session_status` and `list_sessions` return `activated`.
+  `activityState` keeps its last value after the exit, except that `asking`
+  becomes `idle`; `activated` is what tells whether the process runs.
+- Nothing is typed into a worker without a terminal. A notice is kept by the
+  [notification outbox](./session-pause-resume.md#notification-outbox) and
+  delivered after the next activation and the readiness gate.
+
+The agent is not started again by the server. A person opens the worker or uses
+Restart, which starts it with the continue template.
+
+| Operation | Session UI | REST / WebSocket | MCP | Server log |
+|---|---|---|---|---|
+| See that the agent ended | do: the existing display of a worker whose terminal exited | do: existing `activated: false` in session-updated | do: `get_session_status` and `list_sessions` return `activated` | do: `agent_worker_exited` line |
+| Start the agent again, continuing the conversation | do: existing (open the worker, or Restart) | do: existing restart route | not here: automatic relaunch is later work (Issue #2571) | not here: nothing to start from a log |
+| Hold notifications while the agent is gone | not here: automatic, no control | not here: automatic, no control | not here: `send_session_message` answers as for any stored notice | not here: nothing to control |
+
+User-facing column: owner-confirmed 2026-12-30.
+
+**Known limits.**
+
+1. A command that is not a plain single line gets no suffix; its agent's exit
+   is not noticed.
+2. Ctrl+Z on the agent: the shell reports stopped jobs and stays; not noticed.
+3. SIGINT to the typed line, or a child that dies of SIGINT, abandons the rest
+   of the line; the shell stays; not noticed.
+4. An agent that is alive but cannot proceed is not noticed.
+5. Notification kinds whose refusal disposition is `fail`, and `immediateOnly`
+   deliveries, are refused as before, not stored.
+6. A browser tab whose worker connection was down when the agent ended starts
+   the agent again when it reconnects, because connecting to a worker without a
+   terminal activates it (a reload does the same). A tab that received the exit
+   does not (Issue #2572).
+7. After a server ends before it noticed the agent's exit, a prompt that was
+   typed but that nobody received is not delivered again (see the next
+   section).
+
+The `agent_worker_exited` line reports an agent that a signal ended with
+`signal: null` and an `exitCode` of 128 plus the signal number (137 for
+SIGKILL, 143 for SIGTERM), because the shell stands between.
+
+### Noticing that an agent waits for a person
+
+A terminal agent that stops at a permission prompt or a question waits without
+limit, and nobody may be looking at its terminal. The server says so in its log
+(`services/agent-waiting-log.ts`). Every terminal agent worker is covered;
+embedded agents and terminal workers are not. Nothing is answered for the
+person, and there is no TODO, notification or client state.
+
+A **spell** starts when the worker's activity state becomes `asking` and ends
+when it becomes any other state, when its terminal ends, or when the server
+shuts down. Further `asking` reports inside a spell do not restart it. Both
+lines are a contract for log watchers. Neither carries a title, path, command,
+screen text or prompt text.
+
+| Line | Level and message | Fields |
+|---|---|---|
+| After 5 minutes of one spell, and after every further 5 minutes while it lasts | warn, `Agent worker waiting for a person` | `event: 'agent_worker_waiting'`, `sessionId`, `workerId`, `agentId`, `minutes` (whole minutes so far: 5, 10, ...), `startupQuestion` (boolean, read when the line is logged) |
+| When a spell that logged the warn line ends | info, `Agent worker no longer waiting` | `event: 'agent_worker_waiting_ended'`, `sessionId`, `workerId`, `agentId`, `minutes` (whole minutes of the spell, rounded down), `ended`: `state-changed` \| `terminal-ended` |
+
+A spell that ends before 5 minutes logs nothing, and a server shutdown logs
+nothing. The 5 minutes are not a setting. After a server restart, an agent that
+is asking starts a new spell when its state is next reported.
+
+| Operation | Server log | UI | MCP | REST |
+|---|---|---|---|---|
+| Learn from outside that an agent has waited for a person for 5 minutes | do: `agent_worker_waiting`, `agent_worker_waiting_ended` | not here: the existing `asking` display is unchanged | not here: `get_session_status` already returns the activity state | not here: an alarm reads the log |
+
+**Known limits.**
+
+1. The lines follow the activity detector. A screen it misreads is reported
+   wrongly in both directions: a wait that is not reported, or a warn line for
+   an agent that waits for nobody.
+2. An agent whose definition has no asking patterns never gives either line.
+3. Sign-in expiry and other stops that do not read as `asking` are not covered.
+4. When the terminal is stopped (pause, delete, restart) within the detector's
+   300 ms debounce after output that pushed the prompt off the analyzed screen,
+   `ended` reads `state-changed`, not `terminal-ended`.
+
+### Continuing a conversation that does not exist
+
+A terminal agent can end before its conversation has begun, for example on "no"
+at the folder trust question. The server has already stored a conversation id,
+and the agent refuses to resume an id it has no record of.
+
+**The question.** "Does this worker's conversation exist on the agent's side"
+has three answers, `exists`, `absent` and `unknown`
+(`services/agents/conversation-existence.ts`). The built-in Claude Code answers
+from its own record of the conversation id, read as the session's user. Every
+other agent, including a custom one based on it, answers `unknown`. The read is
+bounded at 5 seconds and a failure or a timeout is `unknown`.
+
+**Rule 1: the template.** An activation that would use the continue template
+asks first. Only `absent` changes anything: it uses the start template with the
+same conversation id. `unknown` and `exists` continue as before. A worker with
+no conversation id and the fresh-start mark of a converted session are not
+asked about. The activation reports that it started a new conversation, and the
+restart or resume marker says so.
+
+**Rule 2: the initial prompt.** Whether the prompt goes with such a start is
+decided only by `initial_prompt_delivered`. A missing record is not evidence
+that nobody received the prompt: the agent may have deleted an old record, and
+the task of an old session must not run a second time. When a worker that was
+meant to get the prompt starts this way without it, one warn line,
+`agent_started_fresh_without_prompt`, is logged; a worker that was never meant
+to get it logs the info line `agent_started_new_conversation`.
+
+The flag goes back to "not delivered" in one place only, when an agent's exit
+is noticed and all of these hold: this activation typed the prompt, the answer
+at that moment is `absent`, the exit notice carries no signal, and the exit code
+is 0 to 128. The write is the same save that records the exit. The next
+activation of the worker waits for it.
+
+**Known limits.**
+
+1. When the server ends before it notices the agent's exit, or the session is
+   paused while the exit is being read, the flag stays "delivered": the next
+   start begins a new conversation without the prompt, with the warn line.
+2. Claude Code writes its record after it sends the first message (measured with
+   2.1.358 and a stand-in model: no record when the request arrives, 103 to
+   147 ms later it is there). A CLI that ends by itself with a code of 128 or
+   less inside that interval would get the prompt a second time.
+3. When the stored id has no record and the conversation went on under another
+   id, that conversation cannot be continued; the restart or resume marker shows
+   when a new one starts.
+4. When the ended activation had typed the prompt, the save that clears the
+   stored pid waits for the read, at most for its timeout.
+
+| Operation | Session UI | REST / WebSocket | MCP | Server log |
+|---|---|---|---|---|
+| Start an agent whose conversation does not exist | do: open the worker, or Restart | do: existing restart route | do: existing `resume_session` / `restart_all_agents` | do: `agent_started_fresh_without_prompt` or `agent_started_new_conversation` when the prompt does not go along |
+
+### One activation at a time
+
+Activations of one agent or shell worker object run one after another. A second caller (an attach, a resume, a lazy activation) waits for the first to settle and then decides for itself: with a terminal already there it starts nothing, writes no token or prompt file, revokes nothing, and announces nothing; if the first failed, it runs as a first activation does, with the same refusals. The files have to be written by one activation at a time because their paths come from the worker id. The queue is keyed by the object, so a restart, which activates a new object, never waits.
+
+Before each file write and before the spawn, with nothing awaited in between, every activation asks whether it may still go on. It may not when the session refuses a spawn, when the worker is being or has been deleted (the id is marked before the deletion's first await, and a deletion that fails takes the mark back), or, for an attach or a resume, when a restart is in flight or the session holds another worker object under the id. A start refused because of a deletion removes the prompt and token files it wrote and revokes its token; once the deletion has finished, it also removes the worker's output, and while the deletion is still running it leaves that to the deletion's cleanup, so that a deletion that fails keeps the history; one that gave way to a restart revokes only its own token. A restart answers "not found" for a deleted worker, and checks again before it puts its new object into the session.
+
+A new agent or shell worker, and a restarted terminal agent, do not ask again between the spawn and the session map: once the process is started, the worker is in the session before any other request, timer or I/O result is handled, and no pause or deletion is begun by something that waits on what a start settles before the worker is there. (A pause or a deletion does not itself always wait for I/O before it stops the workers.) Likewise a new worker's output initialisation is called right after that, and takes the worker's output lock at once, so a deletion's output cleanup runs after it. What would break this is a wait added at one of these two points, or a pause or a deletion chained to a start's own promise, also through another promise: for example one begun by something that waits for the activation queue (`ptyActivations`) or `pendingExitWork`, whose waiters today are starts, restarts and restores only. Either needs a check there. The tests pin only an added wait that spans a turn of the event loop (I/O, a timer); the chained shape is guarded by this text and the code comments alone.
+
+An embedded-agent start has three signals:
+- the deletion mark: the worker is deleted, or being deleted;
+- a cancel: a stop was asked while this one start had not sent its init command;
+- being replaced: a conversion holds this worker object, from before its stop until the new object is in the session (a failed conversion lifts it).
+
+Stopping the worker (deletion, pause, restart, conversion) sets the cancel and does not wait for the start; a later start is unaffected. If the process is already spawned, the stop also ends it, revokes the start's token and clears the worker's process, as no exit observer exists yet. Before each output write, before the spawn, and again before the init command, a start asks whether it was cancelled, its worker is deleted or being replaced, or another worker object holds the id. If so it starts nothing, keeps no token of its own, saves nothing, and, once a deletion has finished, removes the worker's output (the memory directory stays: it belongs to the definition and repository, not to the worker). A caller joins a start in flight only for the same worker object and only while it is not cancelled. Held notices are not discarded. If another embedded worker holds the id, or a later start of the same worker has begun, the caller's request continues as that start. Otherwise each caller answers as follows. A session being deleted or paused keeps its own answer.
+
+| Caller of the start | Worker deleted | Replaced by a terminal agent, or stopped with no later start |
+|---|---|---|
+| WebSocket attach | "Worker not found" | the "agent is stopping" text; either the restart has closed the socket and the client attaches again, or the socket gets the text and the client offers Retry |
+| Restart, conversion | "not found" | not reachable: one restart of a worker runs at a time |
+| Restart all | skipped | not reachable, as above |
+| Resume | logged only | logged only |
+| Message panel, notification delivery | the answer for any worker that cannot take a message; a notice follows the outbox rules | "agent is stopping, send again"; a notice stays in the outbox |
+| `send_session_message`, message API | target not found | "agent is stopping, send again" |
+| `delegate_to_worktree` | "worker not found" | success |
+| Bootstrap | not flagged as a failed activation | not flagged |
+| Replacement of a failed incarnation | nothing | nothing |
+
+**Known limits.**
+- A stop after the init command, while that start is still saving the session, does not end the start. A restart with the same definition at that moment joins it and reports success although no agent runs; a second restart starts it. Dropping the start instead is not safe: if its save then fails, its rollback acts on the worker object the new start is using.
+- A file write already in flight when a restart begins cannot be recalled: the token or prompt file may then hold the old start's content, so the restarted agent's MCP calls can get 401, or it can read an old prompt, until its next restart. The same holds for an embedded agent's output write: a cancelled start runs on until its next check, so for that moment two starts can write the output.
+- The deletion mark belongs to one session object. If a worker is deleted and the session is then paused and resumed, all while one restart of that worker between a terminal and an embedded agent is still running, the deleted worker can reappear in the session.
+- If two deletions of one worker overlap and one fails, a start can get through while the other is still running, leaving a terminal of a worker that is no longer listed until the session is paused or the server restarts.
+- Some waits inside an activation have no time limit (the exit work's session save and user lookup, the output offset and epoch loads, the prompt and token file writes, the unelevated directory check, the flush of the missing-directory notice). If one hangs, later attaches of the same worker object wait with it. Restart is the way out, except for the exit work: it belongs to the worker id and a restart waits for it too (#2591 for the file writes).
 
 ### Delivery of `run_process` notices
 
@@ -450,19 +731,53 @@ notices oldest first, so a later notice never overtakes a waiting one.
 
 When the server starts, it performs the following steps in order:
 
-1. **Initialize Sessions** (`initializeSessions`)
-   - Load all sessions from the `sessions` table (`SqliteSessionRepository.findAll`)
-   - For each session:
-     - If `serverPid` is alive (another server instance is running): Skip (don't inherit)
-     - If `serverPid` is dead or missing: Inherit the session
-   - For inherited sessions:
-     - Kill any orphan worker processes that are still alive
-     - Update `serverPid` to the current server's PID
-     - Save the updated session to persistence
+1. **Decide the run world** (see [Stored process ids and run identity](#stored-process-ids-and-run-identity))
 
-2. **Cleanup Orphan Processes** (`cleanupOrphanProcesses`)
-   - After `initializeSessions`, all sessions that should be inherited have been claimed
-   - This step handles any remaining edge cases (e.g., sessions from other dead servers that weren't inherited)
+2. **Initialize Sessions** (`initializeSessions`)
+   - Load all sessions from the `sessions` table (`SqliteSessionRepository.findAll`)
+   - Orphaned and paused sessions are kept as they are
+   - For each other session:
+     - If `serverPid` belongs to another running server: skip (don't inherit), with an info line carrying the ids
+     - If `serverPid` is dead, missing or ignored: inherit the session
+   - For inherited sessions:
+     - Terminate any orphan worker processes that are still alive, subject to the run world and the guards
+     - Sweep processes marked with the session id
+     - Save the session with `serverPid` cleared, so that it is auto-resumed; when the stored pids are ignored, its worker pids are cleared too, so that no later start acts on the old numbers
+
+3. **Cleanup Orphan Processes** (`cleanupOrphanProcesses`)
+   - Handles sessions that carry a dead `serverPid` and were not inherited
+   - Never deletes a session row or its output. A session whose owner server ended after step 2 saw it alive has its workers stopped and swept, and is saved as paused
+   - Leaves an orphaned or paused session as it is and never signals its worker pids; the marker sweep still runs for it
+   - When the stored pids are ignored, leaves every row as it is and sends no pid signal (the marker sweep still runs)
+   - Sessions inherited in step 2 are not yet in memory at this point; they are passed over because their `serverPid` is already cleared
+
+4. **Write the run record**
+
+### Stored process ids and run identity
+
+A stored pid (`server_pid`, a worker's `pid`) names the same process only within one boot and one pid namespace. After a host reboot or a container recreation with the database kept, the number can belong to anything, including the new server or one of its threads (on Linux a signal sent to a thread id reaches the whole process).
+
+**Run identity** (`packages/server/src/lib/run-identity.ts`). On Linux it is three values: the content of `/proc/sys/kernel/random/boot_id`, the link target of `/proc/self/ns/pid`, and the start time of PID 1 (`/proc/1/stat` field 22). The third is needed because a namespace number is reused once its container is gone: it repeated in 5 of 6 measured container recreations. On other platforms, or when a source cannot be read, the identity is unknown.
+
+**Run record.** `<AGENT_CONSOLE_HOME>/server-run.json` holds `{ identity }` (`null` when unknown). It is written atomically (temporary file, then rename) on every start, after the pid decisions, and is read only by the next start. A missing, corrupt or unreadable record counts as no record. A failed write is logged and does not stop the start.
+
+The comparison is made once per start:
+
+| Recorded vs current | `server_pid` check | Signal to a stored worker pid | Marker sweep |
+|---|---|---|---|
+| same identity | as before, and a pid whose thread group is this server counts as this server | sent, subject to the two guards | unchanged |
+| different, or no record | ignored: the session is prepared for resume (paused and orphaned rows keep their handling) | none | unchanged |
+| unknown identity | as before | sent, except to the server's own pid | unchanged |
+
+**Guards (same identity).** No signal is sent to a stored pid when (1) the `Tgid` in `/proc/<pid>/status` is the server's pid, or (2) the process started after the server did (`/proc/<pid>/stat` field 22). A read that fails also means no signal. These files are readable for any user's process, so no elevation is needed. The exception is a host that hides other users' processes (`hidepid`). Where PID 1 is hidden too, the identity is unknown and stored pids are treated as on an unsupported platform. Where the identity is readable, another account's status is not, so no pid signal is sent to its process. For a session selected for resume or cleanup the marker sweep still tries to end the agent processes (a failed sweep is logged and the start goes on); a live `server_pid` keeps its sessions, and neither startup pass touches them.
+
+**Logs.** When stored pids are ignored, one info line per start gives `ignoredServerPids`, `ignoredWorkerPids` and `reason` (`run-identity-changed` or `no-run-record`). With the same identity, each skipped signal gets a line with `sessionId`, `workerId`, `pid` and `reason`.
+
+**Known limits.**
+
+- Within the same boot and pid namespace, a pid reused while the server was down for a long time can still match another process. Closing this needs the process start time stored beside each pid, which is a schema change.
+- Outside Linux the identity is unknown: stored pids are trusted as before, except that the server's own pid is never signalled.
+- On a start with no run record (the first start after this change, or a data directory restored without `server-run.json`), `server_pid` is ignored even when another server is still running on the same data directory: its sessions are taken over and the marker sweep tries to end their agent processes. Stop the other server before such a start. The same holds when the two servers run in different containers or boots.
 
 ### Key Behaviors
 
@@ -472,12 +787,15 @@ When the server starts, it performs the following steps in order:
 | Server A dies, Server C starts | Inherited by Server C | Not touched |
 | Both servers die, Server D starts | Inherited by Server D | Inherited by Server D |
 
+"Not touched" needs a `server_pid` that is checked: servers sharing a data directory from different containers or boots see each other's run record as a different identity.
+
 ### serverPid Field
 
 The `server_pid` column on the `sessions` rows (`serverPid` on the persisted record) tracks which server instance owns each session:
 
 - When a session is created: `serverPid` = current server's PID
-- When a session is inherited on restart: `serverPid` is updated to the new server's PID
+- When a session is inherited on restart: `serverPid` is cleared, then set to the new server's PID when the session is resumed
+- When the server stops normally: every session in its memory is saved with no `serverPid` and no worker pids, after the session manager is disposed and before the database closes. `pausedAt` is not set, so the next start resumes them. Every later save in the same process writes no ids either. Rows of sessions that are not in memory are not written. The write is one transaction: if it fails, it is logged once, the rows keep their ids, and the shutdown goes on. A server that is killed or crashes leaves its ids, and the next start judges them as described above
 - Used to determine if a session should be inherited (dead PID) or left alone (alive PID)
 
 This design supports:

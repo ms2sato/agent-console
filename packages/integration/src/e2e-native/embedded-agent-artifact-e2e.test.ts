@@ -295,6 +295,7 @@ describe('E2E: create_html_artifact through the embedded-agent shipping path (P3
       });
       app.route('/api', api);
       const mcpApp = createMcpApp({
+        isManagedSession: () => false,
         sessionManager: ctx.sessionManager,
         repositoryManager: ctx.repositoryManager,
         agentManager: ctx.agentManager,

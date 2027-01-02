@@ -445,6 +445,7 @@ async function main(): Promise<void> {
 
     const port = getFreePort();
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager: ctx.sessionManager,
       repositoryManager: ctx.repositoryManager,
       agentManager: ctx.agentManager,

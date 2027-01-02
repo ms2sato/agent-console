@@ -136,7 +136,7 @@ describe('Client-Server Boundary: deliverWorkerNotification, embedded-agent targ
     expect(worker).not.toBeNull();
     const notices = createRestartNotices(sessionManager);
 
-    const result = await notices.deliverRestartNotice(session.id, worker!.id, 'watch', 'RESTART-MARKER step one\nstep two');
+    const result = await notices.deliverRestartNotice(session.id, worker!.id, 'watch', 'RESTART-MARKER step one\nstep two', 'server-restart');
     expect(result).toEqual({ ok: true });
 
     await waitFor(() => fake.stdinWrites.join('').includes('RESTART-MARKER'));

@@ -16,6 +16,7 @@ import { CreatorBadge, useCreatorBadgeVisible } from '../sessions/CreatorBadge';
 import { logger } from '../../lib/logger';
 import { ChevronLeftIcon, ChevronRightIcon, ChevronDownIcon, AlertCircleIcon, RefreshIcon, FlagIcon, StopIcon } from '../Icons';
 import { ConfirmDialog } from '../ui/confirm-dialog';
+import { ErrorDialog, useErrorDialog } from '../ui/error-dialog';
 import { EndSessionDialog } from '../sessions/EndSessionDialog';
 import { Spinner } from '../ui/Spinner';
 import { ActivityIndicator } from './ActivityIndicator';
@@ -602,6 +603,7 @@ export function ActiveSessionsSidebar({
   const [isResizing, setIsResizing] = useState(false);
   const [pausedExpanded, setPausedExpanded] = useState(false);
   const [endingPausedSession, setEndingPausedSession] = useState<Session | null>(null);
+  const { errorDialogProps, showError } = useErrorDialog();
   const sidebarRef = useRef<HTMLDivElement>(null);
 
   // Repository data, needed only to know each repository's currently
@@ -758,6 +760,7 @@ export function ActiveSessionsSidebar({
       await onResumeSession?.(sessionId);
     } catch (error) {
       logger.error('Failed to resume session:', error);
+      showError('Resume Failed', error instanceof Error ? error.message : 'Failed to resume session');
       return; // Do not navigate if resume failed
     }
     navigate({ to: '/sessions/$sessionId', params: { sessionId } });
@@ -1171,8 +1174,11 @@ export function ActiveSessionsSidebar({
           onOpenChange={(open) => !open && setEndingPausedSession(null)}
           sessionId={endingPausedSession.id}
           sessionTitle={endingPausedSession.title}
+          session={endingPausedSession}
         />
       )}
+
+      <ErrorDialog {...errorDialogProps} />
 
       {/* Resize handle - only shown when expanded */}
       {!collapsed && !hideResizeHandle && (

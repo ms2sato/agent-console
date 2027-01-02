@@ -535,6 +535,7 @@ async function runDormantEmbeddedTargetScenario(rootDir: string): Promise<void> 
   let server: ReturnType<typeof Bun.serve> | undefined;
   try {
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager: ctx.sessionManager,
       repositoryManager: ctx.repositoryManager,
       agentManager: ctx.agentManager,

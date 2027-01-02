@@ -63,8 +63,12 @@ export interface SessionConverterDeps {
   toPublicWorker: (worker: InternalWorker) => Worker;
   toPersistedWorker: (worker: InternalWorker) => PersistedWorker;
   getServerPid: () => number | null;
+  /** Whether this server has begun to stop; absent in unit tests, meaning it has not. */
+  isServerStopping?: () => boolean;
   /** The session's `prepareForConversion`; absent in unit tests, meaning none. */
   getPrepareForConversion?: (sessionId: string) => PrepareForConversion | null;
+  /** Absent in unit tests, meaning no session is managed. */
+  isManagedSession?: IsManagedSession;
   /**
    * Definition lookup for embedded-agent wire conversions (#1556).
    * Optional, matching `WorkerManager`'s `getEmbeddedAgentFn` test-seam
@@ -73,8 +77,16 @@ export interface SessionConverterDeps {
   getEmbeddedAgent?: (id: string) => EmbeddedAgentDefinition | undefined;
 }
 
+/** Whether the session is one the server's bootstrap config declares. */
+export type IsManagedSession = (sessionId: string) => boolean;
+
 /** Re-export so tests can reference the same type the service expects. */
 export type { RepositoryDisplayLookup as SessionConverterRepositoryLookup };
+
+/** `worker` as persisted with no process id. */
+export function withoutPid(worker: PersistedWorker): PersistedWorker {
+  return worker.type === 'git-diff' || worker.type === 'file-viewer' ? worker : { ...worker, pid: null };
+}
 
 export class SessionConverterService {
   private readonly deps: SessionConverterDeps;
@@ -127,6 +139,11 @@ export class SessionConverterService {
     return this.deps.usernameLookup.getUsername(createdBy);
   }
 
+  /** `managedByConfig` is only ever `true`; other sessions carry no such field. */
+  private deriveManagedByConfig(sessionId: string): { managedByConfig?: true } {
+    return this.deps.isManagedSession?.(sessionId) ? { managedByConfig: true } : {};
+  }
+
   computeActivationState(session: InternalSession): SessionActivationState {
     const ptyWorkers = Array.from(session.workers.values()).filter(
       (w): w is InternalAgentWorker | InternalTerminalWorker =>
@@ -147,17 +164,23 @@ export class SessionConverterService {
   /**
    * Convert an internal session to persisted format with a specific serverPid.
    * Used by pauseSession to save with serverPid = null.
+   *
+   * Once the server has begun to stop, no process id is persisted whatever is
+   * asked for: the processes end with the server, and every save of a live
+   * session takes its shape from here, so none can write an id back.
    */
   toPersistedSessionWithServerPid(session: InternalSession, serverPid: number | null): PersistedSession {
     // session.workers is the source of truth (all workers loaded on init)
-    const workers: PersistedWorker[] = Array.from(session.workers.values()).map(w =>
-      this.deps.toPersistedWorker(w)
-    );
+    const stopping = this.deps.isServerStopping?.() ?? false;
+    const workers: PersistedWorker[] = Array.from(session.workers.values()).map((w) => {
+      const worker = this.deps.toPersistedWorker(w);
+      return stopping ? withoutPid(worker) : worker;
+    });
 
     const base = {
       id: session.id,
       locationPath: session.locationPath,
-      serverPid,
+      serverPid: stopping ? null : serverPid,
       createdAt: session.createdAt,
       workers,
       initialPrompt: session.initialPrompt,
@@ -206,6 +229,7 @@ export class SessionConverterService {
       isShared: this.deriveIsShared(session.createdBy),
       recoveryState: session.recoveryState ?? 'healthy',
       prepareForConversion: this.derivePrepareForConversion(session.id, session.createdBy),
+      ...this.deriveManagedByConfig(session.id),
     };
 
     if (session.type === 'worktree') {
@@ -309,6 +333,7 @@ export class SessionConverterService {
       isShared: this.deriveIsShared(p.createdBy),
       recoveryState: p.recoveryState ?? 'healthy',
       prepareForConversion: this.derivePrepareForConversion(p.id, p.createdBy),
+      ...this.deriveManagedByConfig(p.id),
     };
 
     if (p.type === 'worktree') {

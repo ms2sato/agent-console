@@ -147,6 +147,7 @@ describe('Boundary: an agent reply on a Todo (real comment_todo) appears in GET 
     mcpApp.route(
       '',
       createMcpApp({
+        isManagedSession: () => false,
         sessionManager,
         repositoryManager: await RepositoryManager.create({ jobQueue }),
         agentManager,

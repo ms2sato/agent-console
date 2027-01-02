@@ -20,7 +20,8 @@ import { initOutboundTls } from './lib/outbound-tls.js';
 import { assessEmbeddedAgentBunPath } from './lib/embedded-agent-bun-path-check.js';
 import { realpath, stat } from 'node:fs/promises';
 import { rootLogger, createLogger } from './lib/logger.js';
-import { getConfigDir } from './lib/config.js';
+import { getDbPath } from './lib/config.js';
+import { describeStartupFailure } from './lib/startup-failure.js';
 import { createAppContext, shutdownAppContext, type AppContext, type AppBindings } from './app-context.js';
 import { schemaVersionHeaderMiddleware } from './middleware/schema-version-header.js';
 import * as path from 'path';
@@ -99,13 +100,7 @@ try {
   logger.info('Application context initialized');
 } catch (error) {
   logger.fatal({ err: error }, 'Failed to initialize application context');
-  console.error('\nAPPLICATION INITIALIZATION FAILED\n');
-  console.error('The application could not be initialized. This may be due to:');
-  console.error('  - Corrupted database file');
-  console.error('  - Insufficient disk space');
-  console.error('  - Permission issues\n');
-  console.error('To reset the database, delete the file:');
-  console.error(`  rm ${getConfigDir()}/data.db\n`);
+  console.error(describeStartupFailure(error, getDbPath()).join('\n'));
   process.exit(1);
 }
 
@@ -169,6 +164,7 @@ const replyDeps = {
 };
 const mcpApp = createMcpApp({
   sessionManager: appContext.sessionManager,
+  isManagedSession: appContext.isManagedSession,
   repositoryManager: appContext.repositoryManager,
   agentManager: appContext.agentManager,
   agentDirectory: appContext.agentDirectory,

@@ -5,9 +5,11 @@ import {
   CreateSessionRequestSchema,
   UpdateSessionRequestSchema,
   UpdateSessionMemoRequestSchema,
+  allowsForceDelete,
 } from '@agent-console/shared';
 import { createSessionValidationService } from '../services/session-validation-service.js';
-import { NotFoundError, ValidationError } from '../lib/errors.js';
+import { ConflictError, NotFoundError, ValidationError } from '../lib/errors.js';
+import { DataIntegrityError } from '../database/mappers.js';
 import { vValidator, vQueryValidator } from '../middleware/validation.js';
 import { getOrgRepoFromPath } from '../lib/git.js';
 import { resolveSpawnUsername } from '../services/resolve-spawn-username.js';
@@ -28,15 +30,38 @@ const sessions = new Hono<AppBindings>()
   })
   // Validate all sessions
   .get('/validate', async (c) => {
-    const { sessionManager } = c.get('appContext');
-    const validationService = createSessionValidationService(sessionManager.getSessionRepository());
+    const { sessionManager, repositoryManager } = c.get('appContext');
+    const validationService = createSessionValidationService(
+      sessionManager.getSessionRepository(),
+      repositoryManager,
+    );
     const response = await validationService.validateAllSessions();
     return c.json(response);
   })
-  // Delete an invalid session (removes from persistence without trying to stop workers)
+  // Force-delete a session, only if validating it again still finds it invalid
   .delete('/:id/invalid', async (c) => {
     const sessionId = c.req.param('id');
-    const { sessionManager } = c.get('appContext');
+    const { sessionManager, repositoryManager } = c.get('appContext');
+    const sessionRepository = sessionManager.getSessionRepository();
+    const notInvalid = 'This session is not invalid. Use the normal delete.';
+
+    let persisted;
+    try {
+      persisted = await sessionRepository.findById(sessionId);
+    } catch (err) {
+      if (err instanceof DataIntegrityError) throw new ConflictError(notInvalid);
+      throw err;
+    }
+    if (!persisted) {
+      throw new NotFoundError('Session');
+    }
+
+    const validationService = createSessionValidationService(sessionRepository, repositoryManager);
+    const { issues } = await validationService.validateSession(persisted);
+    if (!allowsForceDelete(issues)) {
+      throw new ConflictError(notInvalid);
+    }
+
     const deleted = await sessionManager.forceDeleteSession(sessionId);
     if (!deleted) {
       throw new NotFoundError('Session');
@@ -199,7 +224,7 @@ const sessions = new Hono<AppBindings>()
       throw new ValidationError('Quick sessions cannot be paused. Use delete instead.');
     }
 
-    const { paused, pauseCommandResult } = await sessionManager.pauseSession(sessionId);
+    const { paused, pauseCommandResult } = await sessionManager.pauseSession(sessionId, 'user');
     if (!paused) {
       throw new NotFoundError('Session');
     }

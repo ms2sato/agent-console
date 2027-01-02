@@ -88,6 +88,48 @@ export class SessionOrphanedError extends ApiError {
 }
 
 /**
+ * 409 Conflict - The session's folder is not there, or could not be read, so it
+ * cannot be resumed. The session stays as it is.
+ */
+export class SessionFolderUnavailableError extends ApiError {
+  constructor(
+    public readonly outcome: 'missing' | 'unknown',
+    /** The filesystem error code, when the check raised one. */
+    public readonly fsCode?: string,
+  ) {
+    super(
+      outcome === 'missing'
+        ? "This session's folder was not found. Put it back, then resume again."
+        : `This session's folder could not be read (${fsCode ?? 'unknown error'}). Fix the access, then resume again.`,
+      409,
+      outcome === 'missing' ? 'session_folder_missing' : 'session_folder_unreadable',
+    );
+    this.name = 'SessionFolderUnavailableError';
+  }
+}
+
+/**
+ * 500 - The session exists but could not be started again. The message is fixed:
+ * the cause goes to the server log only.
+ */
+export class SessionStartFailedError extends ApiError {
+  constructor() {
+    super('The session could not be started. See the server log.', 500, 'session_start_failed');
+    this.name = 'SessionStartFailedError';
+  }
+}
+
+/**
+ * 409 Conflict - Another operation holds the session, so it was not resumed.
+ */
+export class SessionBusyError extends ApiError {
+  constructor() {
+    super('Another operation on this session is in progress. Try again shortly.', 409, 'session_busy');
+    this.name = 'SessionBusyError';
+  }
+}
+
+/**
  * 409 Conflict - The session's owner is already a registered shared account,
  * so there is nothing to convert. Distinct code so a client can tell it from a
  * lost conversion race.
@@ -174,6 +216,17 @@ export class SessionDeletingError extends ApiError {
   constructor(sessionId: string) {
     super(`Session ${sessionId} is being deleted`, 409, 'session_deleting');
     this.name = 'SessionDeletingError';
+  }
+}
+
+/**
+ * 503 Service Unavailable - A terminal was about to start after server shutdown
+ * had begun.
+ */
+export class ServerStoppingError extends ApiError {
+  constructor() {
+    super('The server is shutting down', 503, 'server_stopping');
+    this.name = 'ServerStoppingError';
   }
 }
 

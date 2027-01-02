@@ -288,10 +288,12 @@ function setup(opts?: {
     recordWindowObservation: () => {},
     resolveSpawnUsername: async () => USERNAME,
     resolveDisableClaudeAiConnectors: async () => false,
-    mcpTokenRegistry: { mint: (() => 'mcp-token') as never, revokeByWorker: (() => {}) as never },
+    mcpTokenRegistry: { mint: (() => 'mcp-token') as never, revoke: (() => {}) as never, revokeByWorker: (() => {}) as never },
+    deletionMark: { isWorkerDeleted: () => false, isWorkerDeletionFinished: () => false },
     mcpServerPermissionRepository: { listByScope: (async () => []) as never },
     workerOutputFileManager: {
       forceFlush: (async () => {}) as never,
+      deleteWorkerOutput: (async () => {}) as never,
       resetWorkerOutput: (async () => {
         persisted.length = 0; // a reset truncates the live file
         return 4242;
@@ -323,6 +325,7 @@ function setup(opts?: {
     deliverWorkerNotification: deliverWorkerNotification as never,
     isSessionPausing: () => false,
     onWorkerReady: () => {},
+    onWorkerIdle: () => {},
     storeNotificationForPausingSession: async () => false,
     shutdownGraceMs: opts?.shutdownGraceMs ?? 50,
     sigtermTimeoutMs: opts?.sigtermTimeoutMs ?? 50,

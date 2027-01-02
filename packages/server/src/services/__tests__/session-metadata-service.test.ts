@@ -23,6 +23,8 @@ function createMockSessionRepository(overrides?: Partial<SessionRepository>): Se
     update: mock(() => Promise.resolve(true)),
     findPaused: mock(() => Promise.resolve([])),
     findAllSessionRefs: mock(() => Promise.resolve([])),
+    restorePause: mock(() => Promise.resolve(true)),
+    setPauseOrigin: mock(() => Promise.resolve(true)),
     findSessionRefsByRepositoryId: mock(() => Promise.resolve([])),
     ...overrides,
   };

@@ -14,6 +14,7 @@ import type {
   PersistedWorktreeSession,
   PersistedQuickSession,
   PersistedRepository,
+  PauseOrigin,
 } from '../repositories/persisted-types.js';
 import { createLogger } from '../lib/logger.js';
 
@@ -94,6 +95,7 @@ export function toSessionRow(session: PersistedSession): SessionRowFull {
     initial_prompt_delivered: session.initialPromptDelivered === undefined ? null : (session.initialPromptDelivered ? 1 : 0),
     title: session.title ?? null,
     paused_at: session.pausedAt ?? null,
+    paused_origin: session.pausedAt ? (session.pausedOrigin ?? null) : null,
     parent_session_id: session.parentSessionId ?? null,
     parent_worker_id: session.parentWorkerId ?? null,
     created_by: session.createdBy ?? null,
@@ -334,6 +336,13 @@ export type LegacySessionRow = Omit<Session, 'recovery_state'> & {
   recovery_state: Session['recovery_state'] | null;
 };
 
+/** The stored origin of a paused row; undefined for a row that is not paused or holds an unknown value. */
+function readPauseOrigin(row: { paused_at: string | null; paused_origin: string | null }): PauseOrigin | undefined {
+  if (!row.paused_at) return undefined;
+  const value = row.paused_origin;
+  return value === 'user' || value === 'agent' || value === 'server' ? value : undefined;
+}
+
 /**
  * Convert a database session row and workers to a persisted session.
  * Validates that required fields are present based on session type.
@@ -433,6 +442,7 @@ export function toPersistedSession(
       initialPromptDelivered: session.initial_prompt_delivered === null ? undefined : session.initial_prompt_delivered === 1,
       title: session.title ?? undefined,
       pausedAt: session.paused_at ?? undefined,
+      pausedOrigin: readPauseOrigin(session),
       parentSessionId: session.parent_session_id ?? undefined,
       parentWorkerId: session.parent_worker_id ?? undefined,
       createdBy: session.created_by ?? undefined,
@@ -455,6 +465,7 @@ export function toPersistedSession(
       initialPromptDelivered: session.initial_prompt_delivered === null ? undefined : session.initial_prompt_delivered === 1,
       title: session.title ?? undefined,
       pausedAt: session.paused_at ?? undefined,
+      pausedOrigin: readPauseOrigin(session),
       parentSessionId: session.parent_session_id ?? undefined,
       parentWorkerId: session.parent_worker_id ?? undefined,
       createdBy: session.created_by ?? undefined,

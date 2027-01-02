@@ -531,9 +531,9 @@ describe('AgentWorkerHandler: paused target and deferral (PR-2 of #2204)', () =>
   }
   const target = { sessionId: 'session-1', provenance: 'match' as const };
 
-  it("maps { ok: true, deferred: true } to 'handled'", async () => {
+  it("maps { ok: true, deferred: 'paused' } to 'handled'", async () => {
     const session = buildWorktreeSession(mockSessionOverrides);
-    const { handler } = makeHandler({ live: session, result: { ok: true, deferred: true } });
+    const { handler } = makeHandler({ live: session, result: { ok: true, deferred: 'paused' } });
     expect(await handler.handle(createCiCompletedEvent(), target, { jobId: 'job-1' })).toBe('handled');
   });
 
@@ -567,7 +567,7 @@ describe('AgentWorkerHandler: paused target and deferral (PR-2 of #2204)', () =>
     const { handler, deliverWorkerNotification } = makeHandler({
       live: undefined,
       paused,
-      result: { ok: true, deferred: true },
+      result: { ok: true, deferred: 'paused' },
     });
     expect(await handler.handle(createCiCompletedEvent(), target, { jobId: 'job-9' })).toBe('handled');
     expect(deliverWorkerNotification.mock.calls[0][0]).toBe('session-1');

@@ -1377,7 +1377,7 @@ constraint.
 If the server fails to start after an upgrade with an error containing
 `Migration to v43 aborted: N sessions row(s) carry a non-ISO8601
 created_at/updated_at`, find the offending rows first (read-only, safe to
-run at any time, while the server is stopped):
+run at any time; while the server is stopped, run it as the service account):
 
 ```sql
 SELECT id, created_at, updated_at FROM sessions
@@ -1386,7 +1386,8 @@ WHERE (created_at IS NOT NULL AND created_at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9
 ```
 
 Run it against the data directory's `data.db` with the `sqlite3` CLI (or
-any SQLite client). A pre-flight backup of `data.db` is taken automatically
+any SQLite client; see [Reading or Backing Up `data.db` While the Server
+Runs](#reading-or-backing-up-datadb-while-the-server-runs)). A pre-flight backup of `data.db` is taken automatically
 before this check runs (the same convention every table-rebuild migration
 in this codebase follows), so the pre-upgrade database is preserved even
 though the upgrade itself did not proceed.
@@ -1407,6 +1408,118 @@ UPDATE sessions SET updated_at = '2024-01-01T00:00:00.000Z' WHERE id = '<session
 
 Re-run the query above until it returns zero rows, then restart the
 server -- migration v43 will proceed on the next startup.
+
+## Reading or Backing Up `data.db` While the Server Runs
+
+The database runs in SQLite's WAL mode, so it is **three files**: `data.db`,
+`data.db-wal` and `data.db-shm`. Rows written recently can be in `data.db-wal`
+only. The data directory must be on a local disk: WAL does not work on a network
+file system. If the switch to WAL is refused, the server logs one warning
+(`database_journal_mode`) and runs with the previous journal mode.
+
+### Taking a backup
+
+- **While the server runs,** never copy `data.db` with a file tool: the copy can
+  miss rows. Take the backup as the service account, with the same bun the
+  server runs (`ExecStart` of the unit; `/usr/local/bin/bun` below):
+
+  ```bash
+  sudo -u agentconsole /usr/local/bin/bun -e '
+    import { Database } from "bun:sqlite";
+    process.umask(0o077);
+    const db = new Database("/var/lib/agent-console/data.db", { readwrite: true });
+    db.run("PRAGMA busy_timeout = 5000");
+    db.run("VACUUM INTO ?", ["/path/to/backup.db"]);
+    db.close();
+    console.log("backup written");
+  '
+  ```
+
+  The backup is readable by the service account only. Keep it in a folder other
+  users cannot write.
+
+  Always use a new file name, in a folder the service account can write. Do not
+  create the file beforehand: an empty file is written over and keeps the
+  permissions it had. Success prints `backup written`. If a file with data is
+  already there, it is not touched and the command fails with
+  `output file already exists`.
+
+  The `.backup` command of `sqlite3` works too, if it is version 3.51.3 or newer
+  (`sqlite3 --version`). Run it as the service account, under `umask 077`, with a
+  new file name. Do not point an older `sqlite3` at the live files.
+- **Before copying the files of a stopped server,** make sure no other program
+  has the database open (an SQL tool you left running, for example). If one may,
+  use `.backup` or `VACUUM INTO` instead.
+- **After a clean stop,** `data.db` alone is complete. Check that no
+  `data.db-wal` or `data.db-journal` is left; if one is, copy it with `data.db`.
+- **After a crash,** copy `data.db` together with whichever of `data.db-wal`,
+  `data.db-shm` and `data.db-journal` exist (the last one appears when the
+  server was not in WAL mode).
+
+### Restoring a backup
+
+1. Stop the server and close every other program that has the database open (an
+   SQL tool, for example): one that keeps the old file open can damage the
+   restored one.
+2. Move `data.db-wal`, `data.db-shm` and `data.db-journal` out of the data
+   directory. An old `-wal` or `-journal` left there is replayed into the
+   restored file.
+3. Put the backup in place as `data.db`, owned by the service account. If the
+   same backup set has a `data.db-wal` or `data.db-journal`, put that in place
+   beside it too, with the same owner: it can hold rows, or undo a half-made
+   write. Never take one from another set. It must be named `data.db-wal` (or
+   `data.db-journal`): if the backup was kept under another name, rename the side
+   file the same way as the database file.
+4. Start the server.
+
+Opening a backup made with `.backup` can create `-wal` and `-shm` files beside it.
+
+### Other processes
+
+- While the server runs in WAL mode (its log has `database_journal_mode` with
+  `mode: 'wal'`), a tool that only reads is fine: it does not block the server's
+  writes. In another mode a long read does block them: close the reader if
+  writes fail. A tool that **writes** takes a lock. The server waits for up
+  to 2 seconds for each blocked statement, then fails it with
+  `database is locked`.
+- The whole server stands still while it waits: terminals and every request stop
+  for up to 2 seconds per blocked write.
+- A statement that took 200 ms or more is logged as `Slow database statement`,
+  with its duration and first keyword.
+- **While the server is stopped,** open the database only as the service account,
+  or work on a copy. Even a tool that only **reads** the database, run by another
+  account (a member of the shared group, for example), can leave `data.db-wal` and
+  `data.db-shm` of its own behind, and the server then does not start
+  (`The server cannot write to the database`). Give the two files back to the
+  service account and start again. Do not delete them: they can hold data.
+
+If another process still holds the database when the server starts, and the wait
+runs out, the server can exit and say so. Close that process and start the server
+again. Do not delete `data.db`: it holds every session.
+
+### Going back to the previous journal mode
+
+Reverting the code alone leaves the file in WAL mode, and an older version's copy
+taken before a migration would then be incomplete. To go back:
+
+1. Stop the server.
+2. As the service account, with nothing else connected:
+   `sqlite3 /var/lib/agent-console/data.db 'PRAGMA journal_mode=DELETE;'`
+3. Deploy the previous version.
+
+### Known limits
+
+- In a session whose folder contains the data directory, do not open `data.db`
+  in the file viewer or the diff view: the server would lose its lock on the file,
+  and a tool run afterwards could remove `data.db-wal` with rows in it
+  ([#2657](https://github.com/ms2sato/agent-console/issues/2657)).
+- A database too damaged to be read fully cannot be backed up before a
+  migration, and the migration stops.
+- `data.db-wal` grows while a reader never lets go. It is removed when every
+  connection is closed.
+- A second writer that holds its lock for more than 2 seconds still makes the
+  server's write fail.
+- Do not use a `sqlite3` older than 3.51.3 on the live files.
 
 ## Embedded-Agent Credentials (provider keys, MCP tokens)
 

@@ -97,6 +97,8 @@ function createMockDeps(overrides?: Partial<SessionDeletionDeps>): SessionDeleti
       delete: mock(async () => {}),
       findPaused: mock(async () => []),
       findAllSessionRefs: mock(async () => []),
+      restorePause: mock(async () => true),
+      setPauseOrigin: mock(async () => true),
       findSessionRefsByRepositoryId: mock(async () => []),
     },
     workerManager: asWorkerManager({
@@ -375,6 +377,8 @@ describe('SessionDeletionService', () => {
           delete: mock(async () => { throw new Error('Persistence failure'); }),
           findPaused: mock(async () => []),
           findAllSessionRefs: mock(async () => []),
+          restorePause: mock(async () => true),
+          setPauseOrigin: mock(async () => true),
           findSessionRefsByRepositoryId: mock(async () => []),
         },
       });
@@ -618,6 +622,8 @@ describe('SessionDeletionService', () => {
           delete: mock(async () => {}),
           findPaused: mock(async () => []),
           findAllSessionRefs: mock(async () => []),
+          restorePause: mock(async () => true),
+          setPauseOrigin: mock(async () => true),
           findSessionRefsByRepositoryId: mock(async () => []),
         },
         getSessionLifecycleCallbacks: () => ({ onSessionDeleted }),
@@ -657,6 +663,8 @@ describe('SessionDeletionService', () => {
           delete: mock(async () => {}),
           findPaused: mock(async () => []),
           findAllSessionRefs: mock(async () => []),
+          restorePause: mock(async () => true),
+          setPauseOrigin: mock(async () => true),
           findSessionRefsByRepositoryId: mock(async () => []),
         },
       });
@@ -682,6 +690,8 @@ describe('SessionDeletionService', () => {
           delete: mock(async () => {}),
           findPaused: mock(async () => []),
           findAllSessionRefs: mock(async () => []),
+          restorePause: mock(async () => true),
+          setPauseOrigin: mock(async () => true),
           findSessionRefsByRepositoryId: mock(async () => []),
         },
         memoService: asMemoService({

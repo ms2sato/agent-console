@@ -61,7 +61,7 @@ describe('SessionManager: the conversion hold', () => {
     it('a shared session without a conversion message is flushed as before', async () => {
       const session = await createSession();
       const workerId = workerOfType(session, 'agent').id;
-      await h.manager.pauseSession(session.id);
+      await h.manager.pauseSession(session.id, 'user');
       await h.manager.deliverWorkerNotification(session.id, workerId, {
         kind: 'internal-message',
         tag: 'internal:message',
@@ -80,7 +80,7 @@ describe('SessionManager: the conversion hold', () => {
       const embedded = workerOfType(session, 'embedded-agent');
       const terminalAgent = (await h.manager.createWorker(session.id, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID, name: 'Claude' }))!;
       spyOn(h.manager, 'sendEmbeddedAgentSystemNotification').mockResolvedValue({ ok: true } as never);
-      await h.manager.pauseSession(session.id);
+      await h.manager.pauseSession(session.id, 'user');
       await h.manager.deliverWorkerNotification(session.id, embedded.id, conversionParams());
       await h.manager.resumeSession(session.id);
       ready(ptyOf(session.id, terminalAgent.id));
@@ -131,7 +131,7 @@ describe('SessionManager: the conversion hold', () => {
 
       expect(await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('EARLY-TIMER'))).toEqual({
         ok: true,
-        deferred: true,
+        deferred: 'held',
       });
       expect(typed(pty, from)).toEqual([]);
       expect(readLive).not.toHaveBeenCalled();
@@ -140,6 +140,21 @@ describe('SessionManager: the conversion hold', () => {
       await until(async () => (await rowsOf(session.id)).length === 0);
       await settle();
       expect(typed(pty, from).join('').split('action=EARLY-TIMER')).toHaveLength(2);
+    });
+
+    // Mutation: answering 'held' regardless of a pause in flight fails this case.
+    it('a notification for a held worker whose session is being paused is deferred as paused', async () => {
+      const { session, workerId, pty } = await held();
+      // The pause stays in flight until this terminal reports its exit.
+      pty.kill = () => {};
+      const pause = h.manager.pauseSession(session.id, 'user');
+      expect(h.manager.isPausing(session.id)).toBe(true);
+
+      const result = await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('WHILE-PAUSING'));
+
+      pty.simulateExit(0);
+      await pause;
+      expect(result).toEqual({ ok: true, deferred: 'paused' });
     });
 
     it('keeps the conversion message when the row cap evicts, and the digest starts with it', async () => {
@@ -166,7 +181,7 @@ describe('SessionManager: the conversion hold', () => {
       const worker = internalAgent(session.id, workerId);
       const before = readLive.mock.calls.length;
 
-      await h.manager.pauseSession(session.id);
+      await h.manager.pauseSession(session.id, 'user');
       await settle();
 
       expect(worker.postInjectionOutputWaiters.size).toBe(0);
@@ -257,7 +272,7 @@ describe('SessionManager: the conversion hold', () => {
       // An agent the hold never gates: its rows are the ordinary batch.
       const otherAgent = await registerOtherAgent();
       const other = (await h.manager.createWorker(session.id, { type: 'agent', agentId: otherAgent, name: 'Other' }))!;
-      await h.manager.pauseSession(session.id);
+      await h.manager.pauseSession(session.id, 'user');
       await h.manager.deliverWorkerNotification(session.id, agentId, conversionParams());
       await h.manager.deliverWorkerNotification(session.id, other.id, {
         kind: 'internal-message',
@@ -273,7 +288,7 @@ describe('SessionManager: the conversion hold', () => {
       ready(ptyOf(session.id, agentId));
       await until(() => readLive.mock.calls.length === 1);
 
-      await h.manager.pauseSession(session.id);
+      await h.manager.pauseSession(session.id, 'user');
       look.resolve(LIVE);
       await settle();
 
@@ -289,7 +304,7 @@ describe('SessionManager: the conversion hold', () => {
       const embedded = workerOfType(session, 'embedded-agent');
       const agent = (await h.manager.createWorker(session.id, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID, name: 'Claude' }))!;
       spyOn(h.manager, 'sendEmbeddedAgentSystemNotification').mockResolvedValue({ ok: true } as never);
-      await h.manager.pauseSession(session.id);
+      await h.manager.pauseSession(session.id, 'user');
       await h.manager.deliverWorkerNotification(session.id, embedded.id, conversionParams());
       await h.manager.resumeSession(session.id);
       const exited = ptyOf(session.id, agent.id);
@@ -325,7 +340,7 @@ describe('SessionManager: the conversion hold', () => {
         if (paused || !data.includes('CONVERSION-NOTICE')) return;
         paused = h.manager
           .deliverWorkerNotification(session.id, workerId, message('DURING-RELEASE'))
-          .then(() => h.manager.pauseSession(session.id));
+          .then(() => h.manager.pauseSession(session.id, 'user'));
       };
       answer(pty);
       await until(() => paused !== undefined);
@@ -353,14 +368,14 @@ describe('SessionManager: the conversion hold', () => {
 
     it('is no longer gated once a later hold has delivered', async () => {
       const { session, workerId, pty } = await held();
-      await h.manager.pauseSession(session.id);
+      await h.manager.pauseSession(session.id, 'user');
       h.record = LIVE;
       await h.manager.resumeSession(session.id);
       ready(ptyOf(session.id, workerId));
       await until(async () => (await rowsOf(session.id)).length === 0 && (await openTodos(session.id)).length === 0);
       expect(pty).not.toBe(ptyOf(session.id, workerId));
 
-      await h.manager.pauseSession(session.id);
+      await h.manager.pauseSession(session.id, 'user');
       await h.manager.deliverWorkerNotification(session.id, workerId, message('LATER'));
       const before = readLive.mock.calls.length;
       await h.manager.resumeSession(session.id);
@@ -379,8 +394,8 @@ describe('SessionManager: the conversion hold', () => {
     it('deleting a session forgets its ended-without-delivery keys, and only its own', async () => {
       const { session } = await held();
       const { session: kept } = await held();
-      await h.manager.pauseSession(session.id);
-      await h.manager.pauseSession(kept.id);
+      await h.manager.pauseSession(session.id, 'user');
+      await h.manager.pauseSession(kept.id, 'user');
       expect(keysOf(session.id)).toHaveLength(1);
       expect(keysOf(kept.id)).toHaveLength(1);
 
@@ -392,7 +407,7 @@ describe('SessionManager: the conversion hold', () => {
 
     it('a deletion that did not succeed keeps the ended-without-delivery keys', async () => {
       const { session } = await held();
-      await h.manager.pauseSession(session.id);
+      await h.manager.pauseSession(session.id, 'user');
       const deletion = (h.manager as unknown as { sessionDeletionService: SessionDeletionService }).sessionDeletionService;
       spyOn(deletion, 'forceDeleteSession').mockResolvedValueOnce(false);
 

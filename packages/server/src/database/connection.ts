@@ -1,5 +1,4 @@
 import { Kysely, sql } from 'kysely';
-import { BunSqliteDialect } from 'kysely-bun-sqlite';
 import { Database as BunDatabase } from 'bun:sqlite';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -15,6 +14,8 @@ import { createLogger } from '../lib/logger.js';
 import { isValidSlug } from '../lib/session-data-path.js';
 import { toSessionRow, toWorkerRow, toRepositoryRow, toAgentRow } from './mappers.js';
 import { addDatetime, NOW_ISO8601, ISO8601_GLOB_PATTERN } from './schema-helpers.js';
+import { DATABASE_BUSY_TIMEOUT_MS, LockAwareSqliteDialect } from './sqlite-lock-handling.js';
+import { switchToWal } from './journal-mode.js';
 
 const logger = createLogger('database');
 
@@ -33,7 +34,31 @@ function isDuplicateColumnError(error: unknown): boolean {
 const IN_MEMORY_DB_PATH = ':memory:';
 
 /**
- * Create a sibling backup copy of the SQLite database file before running a
+ * Let SQLite write the whole database, as one consistent state, into `backupPath`.
+ *
+ * It is written under a temporary name and renamed when complete. The temporary
+ * file is created before SQLite fills it, because SQLite would create it with
+ * wider permissions than the database file may have.
+ */
+async function vacuumInto(database: Kysely<Database>, dbPath: string, backupPath: string): Promise<void> {
+  const permissions = (await fsPromises.stat(dbPath)).mode & 0o777;
+  const temporaryPath = `${backupPath}.tmp`;
+  const handle = await fsPromises.open(temporaryPath, 'wx', 0o600);
+  try {
+    await handle.close();
+    await fsPromises.chmod(temporaryPath, permissions);
+    await sql`VACUUM INTO ${temporaryPath}`.execute(database);
+    await fsPromises.rename(temporaryPath, backupPath);
+  } catch (error) {
+    await fsPromises.unlink(temporaryPath).catch((unlinkError: unknown) => {
+      logger.warn({ err: unlinkError, temporaryPath }, 'Failed to remove the unfinished database backup');
+    });
+    throw error;
+  }
+}
+
+/**
+ * Create a sibling backup copy of the SQLite database before running a
  * disruptive migration (e.g. table-recreation in v19).
  *
  * The backup file lives next to the database with a deterministic suffix that
@@ -43,14 +68,17 @@ const IN_MEMORY_DB_PATH = ':memory:';
  * Behaviour:
  *   - In-memory databases (`:memory:`) are skipped — there is no file to copy.
  *     Returns `null` so callers can distinguish "skipped" from "succeeded".
- *   - On copy failure, the underlying error is re-thrown unchanged so the
+ *   - The backup has the database file's permissions.
+ *   - On failure, no file is left and the underlying error is re-thrown so the
  *     caller can abort the migration without bumping the schema version.
+ *   - Must be called outside a transaction on `database`.
  *   - Colons and dots in the ISO-8601 timestamp are replaced with `-` so the
  *     filename is portable across filesystems.
  *
  * @returns The absolute path to the backup file, or `null` when skipped.
  */
 export async function backupDatabaseFile(
+  database: Kysely<Database>,
   dbPath: string,
   fromVersion: number,
   toVersion: number
@@ -62,9 +90,21 @@ export async function backupDatabaseFile(
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
   const backupPath = `${dbPath}.bak.v${fromVersion}-to-v${toVersion}.${timestamp}`;
 
-  await fsPromises.copyFile(dbPath, backupPath);
+  await vacuumInto(database, dbPath, backupPath);
 
   return backupPath;
+}
+
+/**
+ * The one way a database file is opened. The server process must not open `data.db` other than
+ * through SQLite, because closing any descriptor of the file releases the process's locks on it.
+ */
+function openDatabase(dbPath: string): Kysely<Database> {
+  const bunDb = new BunDatabase(dbPath);
+  // Before any other statement, so that the first one already waits for a lock.
+  bunDb.run(`PRAGMA busy_timeout = ${DATABASE_BUSY_TIMEOUT_MS}`);
+  if (dbPath !== IN_MEMORY_DB_PATH) switchToWal(bunDb);
+  return new Kysely<Database>({ dialect: new LockAwareSqliteDialect(bunDb) });
 }
 
 let db: Kysely<Database> | null = null;
@@ -141,11 +181,7 @@ async function doInitializeDatabase(customDbPath?: string): Promise<Kysely<Datab
 
   logger.info({ dbPath }, 'Initializing SQLite database');
 
-  const bunDb = new BunDatabase(dbPath);
-
-  const database = new Kysely<Database>({
-    dialect: new BunSqliteDialect({ database: bunDb }),
-  });
+  const database = openDatabase(dbPath);
 
   // Enable foreign key constraints (required for cascade deletes)
   await sql`PRAGMA foreign_keys = ON`.execute(database);
@@ -206,22 +242,18 @@ export function getGlobalDatabase(): Kysely<Database> | null {
 export async function createDatabaseForTest(dbPath: string = IN_MEMORY_DB_PATH): Promise<Kysely<Database>> {
   logger.debug({ dbPath }, 'Creating database for test');
 
-  const bunDb = new BunDatabase(dbPath);
-
-  const database = new Kysely<Database>({
-    dialect: new BunSqliteDialect({ database: bunDb }),
-  });
+  const database = openDatabase(dbPath);
 
   // Enable foreign key constraints
   await sql`PRAGMA foreign_keys = ON`.execute(database);
 
   // Run schema migrations. Deliberately pass the `:memory:` sentinel here
-  // even when `bunDb` itself is file-backed (a real `dbPath`): a test
+  // even when the database itself is file-backed (a real `dbPath`): a test
   // database is never a pre-existing production file, so the v19 migration
   // pre-flight backup (`backupDatabaseFile`) has nothing worth protecting.
   // Passing `IN_MEMORY_DB_PATH` skips that backup's `fsPromises.copyFile`
   // call entirely, which is also what keeps this factory correct when run
-  // inside the full server test suite: `bun:sqlite`'s `BunDatabase` writes
+  // inside the full server test suite: `bun:sqlite` writes
   // the real file to real disk regardless of `dbPath`, but `fs/promises`
   // itself is process-globally mocked to memfs the moment any sibling test
   // file in the same process imports `test-utils.js` (see
@@ -246,7 +278,7 @@ export async function createDatabaseForTest(dbPath: string = IN_MEMORY_DB_PATH):
  * migration function's own `PRAGMA user_version = N` and the dispatch guards
  * stay literal: they ARE the migrations.
  */
-export const LATEST_SCHEMA_VERSION = 60;
+export const LATEST_SCHEMA_VERSION = 61;
 
 /**
  * Run database migrations based on PRAGMA user_version.
@@ -503,6 +535,10 @@ async function runMigrations(database: Kysely<Database>, dbPath: string): Promis
 
   if (currentVersion < 60) {
     await migrateToV60(database);
+  }
+
+  if (currentVersion < 61) {
+    await migrateToV61(database);
   }
 }
 
@@ -1320,7 +1356,7 @@ export async function migrateToV19(
   // throws and aborts the migration so user_version stays at 18 and the
   // caller can investigate (disk full, permissions, etc.) without a
   // partially-rebuilt sessions table. Skipped for in-memory databases.
-  const backupPath = await backupDatabaseFile(dbPath, 18, 19);
+  const backupPath = await backupDatabaseFile(database, dbPath, 18, 19);
   if (backupPath !== null) {
     logger.info({ backupPath }, 'Database backup created');
   }
@@ -2532,7 +2568,7 @@ export async function migrateToV42(
   // migrateToV19's: a copy failure throws and aborts the migration so
   // user_version stays at 41 and the caller can investigate without a
   // partially-rebuilt repositories table. Skipped for in-memory databases.
-  const backupPath = await backupDatabaseFile(dbPath, 41, 42);
+  const backupPath = await backupDatabaseFile(database, dbPath, 41, 42);
   if (backupPath !== null) {
     logger.info({ backupPath }, 'Database backup created');
   }
@@ -2728,7 +2764,7 @@ export async function migrateToV43(
   // hardcoded literal, so the backup filename stays correct whether v43 runs
   // directly after v41 (this branch, today) or after v42 (once the sibling
   // v42 migration lands and this branch rebases).
-  const backupPath = await backupDatabaseFile(dbPath, currentVersion, 43);
+  const backupPath = await backupDatabaseFile(database, dbPath, currentVersion, 43);
   if (backupPath !== null) {
     logger.info({ backupPath }, 'Database backup created');
   }
@@ -3477,9 +3513,12 @@ export async function migrateFromJson(database: Kysely<Database>): Promise<void>
       // where another caller might get a reference to a destroyed database
       db = null;
       await database.destroy();
-      if (fs.existsSync(dbPath)) {
-        fs.unlinkSync(dbPath);
-        logger.info({ dbPath }, 'Deleted database file after failed migration');
+      // Side files first: a leftover -wal must never outlive the database it belongs to.
+      for (const file of [`${dbPath}-wal`, `${dbPath}-shm`, dbPath]) {
+        if (fs.existsSync(file)) {
+          fs.unlinkSync(file);
+          logger.info({ dbPath: file }, 'Deleted database file after failed migration');
+        }
       }
     } catch (cleanupError) {
       logger.error({ err: cleanupError }, 'Failed to clean up database after migration failure');
@@ -4179,4 +4218,28 @@ export async function migrateToV60(database: Kysely<Database>): Promise<void> {
   });
 
   logger.info('Migration to v60 completed');
+}
+
+/**
+ * Migration v61: Add `sessions.paused_origin`, who paused a paused session.
+ * Nullable, no backfill: rows paused before it stay null.
+ *
+ * Rollback (manual):
+ * ```
+ * ALTER TABLE sessions DROP COLUMN paused_origin;
+ * PRAGMA user_version = 60;
+ * ```
+ *
+ * @internal Exported for testing.
+ */
+export async function migrateToV61(database: Kysely<Database>): Promise<void> {
+  logger.info('Running migration to v61: Adding paused_origin column to sessions');
+
+  // One transaction: a rerun after an interrupted run would fail on a duplicate column.
+  await database.transaction().execute(async (trx) => {
+    await sql`ALTER TABLE sessions ADD COLUMN paused_origin TEXT`.execute(trx);
+    await sql`PRAGMA user_version = 61`.execute(trx);
+  });
+
+  logger.info('Migration to v61 completed');
 }

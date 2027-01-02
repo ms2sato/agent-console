@@ -35,6 +35,23 @@ describe('buildBootstrapReport', () => {
 });
 
 describe('logBootstrapReport', () => {
+  it('a child entry line carries the parent link change and its failures', () => {
+    const lines: object[] = [];
+    const logger = { info: (obj: object) => void lines.push(obj), warn: () => {}, error: () => {} };
+    const link = {
+      parentLinkUpdated: true,
+      parentLinkWouldChange: true,
+      previousParentSessionId: 'old',
+      parentSessionId: 'new',
+      parentLinkFailed: true,
+      parentMessageFailed: true,
+    };
+
+    logBootstrapReport(logger, buildBootstrapReport(false, [{ kind: 'session', key: 'helper', decision: 'exists', ...link }], []));
+
+    expect(lines[0]).toEqual({ kind: 'session', key: 'helper', ...link });
+  });
+
   it('real run: one line per entry with its own level and wording', () => {
     const { lines, logger } = capture();
     logBootstrapReport(logger, buildBootstrapReport(false, ENTRIES, []));

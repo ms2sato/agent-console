@@ -180,7 +180,7 @@ describe('Client-Server Boundary: POST /api/sessions/:id/convert-to-shared', () 
       findSession: async (id) =>
         ctx.sessionManager.getSession(id) ?? (await ctx.sessionManager.getPersistedSession(id)),
       isSessionLive: (id) => ctx.sessionManager.getSession(id) !== undefined,
-      pauseSession: (id) => ctx.sessionManager.pauseSession(id),
+      pauseSession: (id) => ctx.sessionManager.pauseSession(id, 'user'),
       resumeSession: async (id) => (resumeFails ? null : ctx.sessionManager.resumeSessionAsConversionContinuation(id)),
       acquireLifecycleLock: (id) => ctx.sessionManager.acquireSessionLifecycleLock(id),
       releaseLifecycleLock: (id) => ctx.sessionManager.releaseSessionLifecycleLock(id),

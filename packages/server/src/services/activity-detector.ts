@@ -9,6 +9,7 @@
 
 import type { AgentActivityState, AgentActivityPatterns } from '@agent-console/shared';
 import { createLogger } from '../lib/logger.js';
+import { TerminalScreen, type TerminalSize } from './terminal-screen.js';
 
 const logger = createLogger('activity-detector');
 
@@ -17,12 +18,16 @@ const logger = createLogger('activity-detector');
 // Matches: ESC followed by single char (@-Z, \, -, _) OR [ followed by params and terminator
 const ANSI_REGEX = /\x1B(?:[@-Z\\-_]|\[[0-?]{0,16}[ -/]{0,4}[@-~])/g;
 
+/** How long after Enter or Esc the screen is read again. */
+// Measured 2027-01-01 over 62 dialog endings on a loaded host: the longest took 331 ms to leave the rows.
+export const KEY_REREAD_DELAY_MS = 500;
 
 export interface ActivityDetectorOptions {
-  bufferSize?: number;        // Max buffer size (default: 1000)
+  terminalSize: TerminalSize; // The size of the terminal whose output is processed
   debounceMs?: number;        // Debounce time (default: 300ms)
   onStateChange?: (state: AgentActivityState) => void;
   activityPatterns?: AgentActivityPatterns; // Optional patterns from agent definition
+  startupQuestionPatterns?: string[]; // Those of the asking patterns that mean the start-up question
   // Configurable timeouts for testing
   rateWindowMs?: number;      // Time window for rate calculation (default: 2000ms)
   activeCountThreshold?: number; // Threshold outputs to consider "active" (default: 20)
@@ -30,9 +35,29 @@ export interface ActivityDetectorOptions {
   userTypingTimeoutMs?: number; // User typing timeout (default: 5000ms)
 }
 
+interface CompiledPatterns {
+  plain: RegExp[];
+  // TUI renders text via ANSI cursor positioning, so after ANSI stripping the spaces between words are
+  // lost (e.g., "Do you want" -> "Doyouwant"); these have their literal spaces removed to match it.
+  spaceless: RegExp[];
+}
+
+function compilePatterns(patterns: string[]): CompiledPatterns {
+  return {
+    plain: patterns.map(pattern => new RegExp(pattern, 'i')),
+    spaceless: patterns.map(pattern => new RegExp(pattern.replace(/ /g, ''), 'i')),
+  };
+}
+
+function matchesAny({ plain, spaceless }: CompiledPatterns, text: string): boolean {
+  if (plain.some(pattern => pattern.test(text))) return true;
+  const spacelessText = text.replace(/ /g, '');
+  return spaceless.some(pattern => pattern.test(spacelessText));
+}
+
 export class ActivityDetector {
-  private buffer: string = '';
-  private bufferSize: number;
+  private screen: TerminalScreen | null = null;
+  private disposed: boolean = false;
   private debounceMs: number;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private idleCheckTimer: ReturnType<typeof setTimeout> | null = null;
@@ -63,8 +88,11 @@ export class ActivityDetector {
   // Spaceless variants for TUI cursor-positioned text (ANSI stripping loses spaces)
   private spacelessAskingPatterns: RegExp[] = [];
 
-  constructor(options: ActivityDetectorOptions = {}) {
-    this.bufferSize = options.bufferSize ?? 1000;
+  private readonly startupQuestion: CompiledPatterns;
+  /** Whether the latest asking analysis matched a start-up question pattern (read through {@link isStartupQuestion}). */
+  private matchedStartupQuestion: boolean = false;
+
+  constructor(options: ActivityDetectorOptions) {
     this.debounceMs = options.debounceMs ?? 300;
     this.onStateChange = options.onStateChange;
     this.rateWindowMs = options.rateWindowMs ?? 2000;
@@ -72,44 +100,31 @@ export class ActivityDetector {
     this.noOutputIdleMs = options.noOutputIdleMs ?? 2000;
     this.userTypingTimeoutMs = options.userTypingTimeoutMs ?? 5000;
 
-    // Compile asking patterns if provided
-    if (options.activityPatterns?.askingPatterns) {
-      this.askingPatterns = options.activityPatterns.askingPatterns.map(
-        pattern => new RegExp(pattern, 'i')
-      );
-      // Also compile spaceless variants: TUI renders text via ANSI cursor positioning,
-      // so after ANSI stripping, spaces between words are lost (e.g., "Do you want" → "Doyouwant").
-      // Remove literal spaces from patterns to match this concatenated text.
-      this.spacelessAskingPatterns = options.activityPatterns.askingPatterns.map(
-        pattern => new RegExp(pattern.replace(/ /g, ''), 'i')
-      );
-    }
+    const asking = compilePatterns(options.activityPatterns?.askingPatterns ?? []);
+    this.askingPatterns = asking.plain;
+    this.spacelessAskingPatterns = asking.spaceless;
+    this.startupQuestion = compilePatterns(options.startupQuestionPatterns ?? []);
+    // A terminal is held only when there are asking patterns to match against it.
+    if (this.askingPatterns.length > 0) this.screen = new TerminalScreen(options.terminalSize);
   }
 
   /**
    * Process incoming terminal output
    */
   processOutput(data: string): void {
+    if (this.disposed) return;
+
+    this.screen?.write(data);
+
     const now = Date.now();
     this.lastOutputTime = now;
 
     // Strip ANSI escape sequences for clean character count
     const cleanData = data.replace(ANSI_REGEX, '');
 
-    // Compress consecutive spaces/tabs to single space for buffer efficiency
-    // TUI output often pads lines with spaces to fill terminal width,
-    // which wastes buffer space and can push asking patterns out of the analysis window
-    const compressedData = cleanData.replace(/[^\S\n]{2,}/g, ' ');
-
     // Debug: Log all incoming output
     if (cleanData.length > 0) {
       logger.trace({ charCount: cleanData.length, data: cleanData }, 'Received output');
-    }
-
-    // Add to buffer for pattern analysis (use compressed data to prevent overflow)
-    this.buffer += compressedData;
-    if (this.buffer.length > this.bufferSize) {
-      this.buffer = this.buffer.slice(-this.bufferSize);
     }
 
     // Count-based detection: track output count over time
@@ -133,22 +148,27 @@ export class ActivityDetector {
       }
     }
 
-    // Debounce: analyze buffer for patterns after output stops
+    // Debounce: analyze the screen for patterns after output stops
     // Only reset debounce timer if there's actual text content (not just ANSI sequences)
     // This prevents TUI updates (cursor blink, etc.) from blocking pattern detection
     if (cleanData.length > 0) {
-      if (this.debounceTimer) {
-        clearTimeout(this.debounceTimer);
-      }
-      this.debounceTimer = setTimeout(() => {
-        this.analyzeBuffer();
-      }, this.debounceMs);
+      this.scheduleScreenRead(this.debounceMs);
     }
 
     // Schedule idle check when in active state
     this.scheduleIdleCheck();
   }
 
+
+  /** Read the screen after `delayMs`, in place of a read that is already waiting. */
+  private scheduleScreenRead(delayMs: number): void {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = setTimeout(() => {
+      this.screen?.readTail((text) => this.analyzeScreen(text));
+    }, delayMs);
+  }
 
   /**
    * Schedule a check for idle transition (5 seconds after last output)
@@ -175,7 +195,7 @@ export class ActivityDetector {
   }
 
   /**
-   * Check if any asking pattern matches the buffer
+   * Check if any asking pattern matches the text
    * Returns false if no patterns are configured (rate-based detection only)
    *
    * Tests both original patterns and spaceless variants because TUI applications
@@ -184,42 +204,19 @@ export class ActivityDetector {
    * also be tested without spaces.
    */
   private hasAskingPattern(text: string): boolean {
-    // Skip pattern-based detection if no patterns configured
-    if (this.askingPatterns.length === 0) {
-      return false;
-    }
-
-    // Test original patterns against original text
-    for (const pattern of this.askingPatterns) {
-      if (pattern.test(text)) {
-        return true;
-      }
-    }
-
-    // Test spaceless patterns against spaceless text
-    // TUI cursor positioning causes spaces to be lost after ANSI stripping
-    const spacelessText = text.replace(/ /g, '');
-    for (const pattern of this.spacelessAskingPatterns) {
-      if (pattern.test(spacelessText)) {
-        return true;
-      }
-    }
-
-    return false;
+    return matchesAny({ plain: this.askingPatterns, spaceless: this.spacelessAskingPatterns }, text);
   }
 
 
   /**
-   * Analyze the buffer to detect state (called after output stops)
+   * Analyze the last rows of the screen to detect state (called after output stops)
    * Rate-based detection handles active state; this handles asking patterns
    */
-  private analyzeBuffer(): void {
-    // Buffer already contains clean data (ANSI stripped in processOutput)
-    // Get last few lines for analysis
-    const lastPart = this.buffer.slice(-500);
-
+  private analyzeScreen(text: string): void {
     // Check for asking patterns (permission prompts)
-    if (this.hasAskingPattern(lastPart)) {
+    if (this.hasAskingPattern(text)) {
+      // Before setState: the state change callbacks read it.
+      this.matchedStartupQuestion = matchesAny(this.startupQuestion, text);
       this.setState('asking');
       return;
     }
@@ -267,6 +264,11 @@ export class ActivityDetector {
     return this.currentState;
   }
 
+  /** Whether the agent is `asking` its start-up question. */
+  isStartupQuestion(): boolean {
+    return this.currentState === 'asking' && this.matchedStartupQuestion;
+  }
+
   /**
    * Called when user input is received (not Enter)
    * Sets userTyping flag and resets timeout
@@ -309,9 +311,8 @@ export class ActivityDetector {
    * Called when user presses Enter (submit) or ESC (cancel)
    * Clears userTyping flag immediately and moves to idle.
    *
-   * In 'asking' state, ESC clears the buffer and Enter keeps it. Because Enter
-   * keeps it, an answered question can read as 'asking' again when less than
-   * the analyzed window of new output follows it and then nothing.
+   * What is on the screen is not forgotten: the screen is read again shortly, even
+   * with no further output, and a question still shown reads as 'asking' again.
    * @param fromEsc - true if triggered by ESC key (cancel), false for Enter (submit)
    */
   clearUserTyping(fromEsc: boolean = false): void {
@@ -324,28 +325,20 @@ export class ActivityDetector {
       this.userTypingTimer = null;
     }
 
-    // When ESC is pressed while in 'asking' state:
-    // - Clear buffer so old asking patterns don't persist
-    // - Re-enable rate detection
-    // - Transition to idle (Claude will trigger active if it starts working)
-    if (fromEsc && this.currentState === 'asking') {
-      logger.debug('Clearing buffer and re-enabling rate detection (ESC in asking state)');
-      this.buffer = '';
-      this.suppressRateDetection = false;
-      // Don't return early - let it transition to idle below
-    }
-
-    // Enter in 'asking': keep the buffer, because the next question of a dialog
-    // may repaint only partly and the footer then comes from the earlier output.
     // Re-enable rate detection since user has responded
-    if (!fromEsc && this.currentState === 'asking') {
-      logger.debug('Re-enabling rate detection (Enter in asking state)');
+    if (this.currentState === 'asking') {
+      logger.debug('Re-enabling rate detection (answered or dismissed)');
       this.suppressRateDetection = false;
     }
 
     // For Enter (submit), transition to idle first, let processOutput() handle active transition
     if (this.currentState !== 'idle') {
       this.setState('idle');
+    }
+
+    // The key may have left the dialog up with nothing new to print.
+    if (this.screen) {
+      this.scheduleScreenRead(KEY_REREAD_DELAY_MS);
     }
   }
 
@@ -356,34 +349,29 @@ export class ActivityDetector {
     return Date.now() - this.lastOutputTime;
   }
 
+  /** Follow the terminal's size. */
+  resize(cols: number, rows: number): void {
+    this.screen?.resize(cols, rows);
+  }
+
   /**
-   * Reset the detector
+   * The terminal's process has ended: nothing left on its screen is a question
+   * to answer. Disposes the detector.
    */
-  reset(): void {
-    this.buffer = '';
-    this.currentState = 'idle';
-    this.lastOutputTime = 0;
-    this.outputHistory = [];
-    this.userTyping = false;
-    this.suppressRateDetection = false;
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
-    }
-    if (this.idleCheckTimer) {
-      clearTimeout(this.idleCheckTimer);
-      this.idleCheckTimer = null;
-    }
-    if (this.userTypingTimer) {
-      clearTimeout(this.userTypingTimer);
-      this.userTypingTimer = null;
+  processEnded(): void {
+    this.dispose();
+    if (this.currentState === 'asking') {
+      this.setState('idle');
     }
   }
 
   /**
-   * Cleanup
+   * Cleanup. Nothing is detected after this.
    */
   dispose(): void {
+    this.disposed = true;
+    this.screen?.dispose();
+    this.screen = null;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;

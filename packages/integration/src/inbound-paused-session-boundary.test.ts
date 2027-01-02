@@ -152,7 +152,21 @@ describe('Boundary: inbound webhook to a paused session is deferred into the res
     expect(digestWrites[0]).toContain('count=1');
     expect(digestWrites[0]).toContain('[inbound:ci:completed]');
 
-    expect(await ctx.db.selectFrom('deferred_worker_notifications').selectAll().execute()).toHaveLength(0);
+    // The rows of the pause are gone before the digest is delivered. The digest's own row
+    // lives until its Enter is written.
+    // Deleting that row at the text write makes this assertion fail.
+    const beforeEnter = await ctx.db.selectFrom('deferred_worker_notifications').selectAll().execute();
+    expect(beforeEnter.map((r) => r.kind)).toEqual(['internal-paused-digest']);
+
+    // The terminal shows the digest; its Enter follows, and only then is that row removed.
+    const digestPty = ptyFactory.instances.find((p) => p.writtenData.includes(digestWrites[0]))!;
+    digestPty.simulateData('the digest, as the terminal shows it');
+
+    await waitFor(async () => {
+      const rows = await ctx.db.selectFrom('deferred_worker_notifications').selectAll().execute();
+      return rows.length === 0;
+    }, 'the row of the digest to be removed');
+    expect(digestPty.writtenData.at(-1)).toBe('\r');
   });
 
   it('one malformed paused row does not block routing: the live session and the other paused session are still targeted', async () => {
@@ -202,7 +216,15 @@ describe('Boundary: inbound webhook to a paused session is deferred into the res
 
       // The live session's notice is recorded first and waits (at most the readiness cap) until its
       // agent has started; once delivered its row is gone. Only the paused session's row stays.
+      const shown = new Set<(typeof ptyFactory.instances)[number]>();
       const deferred = await waitFor(async () => {
+        // The live terminal shows the typed notice once; its Enter follows.
+        for (const pty of ptyFactory.instances) {
+          if (!shown.has(pty) && pty.writtenData.some((w) => w.includes('[inbound:ci:completed]'))) {
+            shown.add(pty);
+            pty.simulateData('the notice, as the terminal shows it');
+          }
+        }
         const rows = await ctx.db.selectFrom('deferred_worker_notifications').selectAll().execute();
         return rows.every((r) => r.session_id === paused.id) ? rows : null;
       }, 'the live session notice to be delivered and its row removed');

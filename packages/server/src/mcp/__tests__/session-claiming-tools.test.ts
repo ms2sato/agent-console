@@ -140,6 +140,13 @@ describe('SESSION_CLAIMING_TOOLS registry', () => {
     expect(gateToolNameLiteral(resumeBlock!)).toBe('resume_session');
   });
 
+  it('lists restart_agent, and its registration calls the shared gate under that name', () => {
+    expect(SESSION_CLAIMING_TOOLS).toContain('restart_agent');
+    const block = claiming.find((b) => b.name === 'restart_agent');
+    expect(block).toBeDefined();
+    expect(gateToolNameLiteral(block!)).toBe('restart_agent');
+  });
+
   it('has no duplicate names', () => {
     expect(new Set(SESSION_CLAIMING_TOOLS).size).toBe(SESSION_CLAIMING_TOOLS.length);
   });

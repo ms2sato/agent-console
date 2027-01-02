@@ -25,7 +25,7 @@ import { createLogger, rootLogger } from '../lib/logger.js';
 import { crossSiteRefusal, CROSS_SITE_REFUSED_ERROR } from '../middleware/same-origin-guard.js';
 import { getServerPid } from '../lib/config.js';
 import { serverConfig } from '../lib/server-config.js';
-import { ForbiddenError, SessionDeletingError, SessionPausingError } from '../lib/errors.js';
+import { ForbiddenError, ServerStoppingError, SessionDeletingError, SessionPausingError } from '../lib/errors.js';
 import { sendSessionsSync, createAppMessageHandler } from './app-handler.js';
 import { BufferedWebSocketSender } from './buffered-ws-sender.js';
 import { liveReadyState } from './socket-key.js';
@@ -35,7 +35,9 @@ import { resolveSpawnUsername } from '../services/resolve-spawn-username.js';
 import {
   EmbeddedAgentActivationError,
   GENERIC_EMBEDDED_ACTIVATION_FAILURE_MESSAGE,
+  AGENT_STOPPING_MESSAGE,
 } from '../services/embedded-agent-worker-service.js';
+import { ActivationSupersededError } from '../services/worker-manager.js';
 
 const logger = createLogger('websocket');
 
@@ -263,7 +265,6 @@ const REQUIRED_INIT_STEPS = [
   'setGlobalWorkerExitCallback',
   'setSessionLifecycleCallbacks',
   'setWebSocketCallbacks',
-  'setupPtyExitCallback',
   'setAgentLifecycleCallbacks',
   'setEmbeddedAgentLifecycleCallbacks',
   'setRepositoryLifecycleCallbacks',
@@ -345,7 +346,10 @@ export async function setupWebSocketRoutes(
     const session = sessionManager.getSession(sessionId);
     if (session) {
       const worker = session.workers.find(w => w.id === workerId);
-      if (worker) {
+      // A worker whose terminal has ended goes `idle` to clear `asking`; there is no agent to report
+      // as idle, and its exit has its own notification.
+      const terminalEnded = worker?.type === 'agent' && !worker.activated;
+      if (worker && !terminalEnded) {
         notificationManager.onActivityChange(
           {
             id: sessionId,
@@ -461,10 +465,6 @@ export async function setupWebSocketRoutes(
     },
   });
   completedSteps.add('setWebSocketCallbacks');
-
-  // Set up PTY exit callback to broadcast session activation state changes
-  sessionManager.setupPtyExitCallback();
-  completedSteps.add('setupPtyExitCallback');
 
   // Set up agent lifecycle callbacks to broadcast to all app clients
   agentManager.setLifecycleCallbacks({
@@ -1079,6 +1079,24 @@ export async function setupWebSocketRoutes(
                   }
                   return;
                 }
+                if (err instanceof ActivationSupersededError) {
+                  if (connectionClosed) return;
+                  // Deleted: not found. Replaced, or a deletion still running: ask again.
+                  if (!sessionManager.getWorker(sessionId, workerId)) {
+                    refuseOpenedSocket(ws, 'Worker not found', 'WORKER_NOT_FOUND');
+                  } else {
+                    refuseOpenedSocket(ws, AGENT_STOPPING_MESSAGE, 'ACTIVATION_FAILED');
+                  }
+                  return;
+                }
+                if (err instanceof ServerStoppingError) {
+                  // As for a terminal: a close code the client reconnects after.
+                  if (!connectionClosed) {
+                    registry.removeWorkerConnection(sessionId, workerId, ws);
+                    ws.close(WS_CLOSE_CODE.INTERNAL_ERROR, 'Server is shutting down');
+                  }
+                  return;
+                }
                 if (err instanceof SessionPausingError) {
                   // Same terminal answer a socket open at pause time gets.
                   if (!connectionClosed) {
@@ -1139,6 +1157,12 @@ export async function setupWebSocketRoutes(
             }
             if (err instanceof SessionPausingError) {
               refuseOpenedSocket(ws, 'Session is pausing', 'SESSION_PAUSED');
+              return;
+            }
+            if (err instanceof ServerStoppingError) {
+              // The worker has not ended: no exit message, and a close code the client reconnects after.
+              registry.removeWorkerConnection(sessionId, workerId, ws);
+              ws.close(WS_CLOSE_CODE.INTERNAL_ERROR, 'Server is shutting down');
               return;
             }
             logger.error({ sessionId, workerId, err }, 'Error restoring PTY worker');

@@ -7,6 +7,8 @@ import { TimerManager, ONCE_RETRY_MS, type TimerFire } from '../timer-manager.js
 import type { IntervalTimerInfo, TimerInfo } from '@agent-console/shared';
 import type { TimerRecord } from '../../repositories/timer-repository.js';
 
+import { rootLogger } from '../../lib/logger.js';
+
 /** Narrow to an interval timer / record; the one-shot kind has no interval fields to assert on. */
 function intervalOf(info: TimerInfo | undefined): IntervalTimerInfo | undefined {
   if (info !== undefined && info.kind !== 'interval') throw new Error('expected an interval timer');
@@ -88,6 +90,41 @@ describe('TimerManager with persistence', () => {
       expect(manager.getTimer(timer.id)).toBeUndefined();
       expect(await repository.findAll()).toHaveLength(0);
       expect(onTick).toHaveBeenCalledTimes(1);
+    });
+
+    // Mutation caught: 'worker-removed' joining the outcomes an interval timer keeps ticking on, the
+    // delete leaving the row, or a second warning.
+    it('an interval timer whose worker is removed is deleted, row included, with one warning naming it', async () => {
+      const warn = jest.spyOn(rootLogger, 'warn');
+      try {
+        jest.useFakeTimers();
+        onTick.mockImplementation(() => Promise.resolve('worker-removed'));
+        const timer = manager.createTimer({ ...base, intervalSeconds: 60 });
+
+        await fireOnce();
+
+        expect(manager.getTimer(timer.id)).toBeUndefined();
+        expect(await repository.findAll()).toHaveLength(0);
+        // rootLogger is process-global: only warnings naming this timer count.
+        const mine = warn.mock.calls.filter((c) => (c[0] as { timerId?: string } | undefined)?.timerId === timer.id);
+        expect(mine.map((c) => c[1])).toEqual(['Interval timer dropped: its worker no longer exists in the session']);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    // Mutation caught: settleOnce treating 'worker-removed' as 'retry'. Passes without the new outcome too.
+    it('a one-shot is deleted, row included, on worker-removed', async () => {
+      jest.useFakeTimers();
+      setSystemTime(new Date('2026-12-19T00:00:00.000Z'));
+      onTick.mockImplementation(() => Promise.resolve('worker-removed'));
+      const timer = manager.createTimer({ ...base, fireAt: '2026-12-19T00:01:00.000Z' });
+
+      await fireOnce();
+      setSystemTime();
+
+      expect(manager.getTimer(timer.id)).toBeUndefined();
+      expect(await repository.findAll()).toHaveLength(0);
     });
 
     /** An interval tick whose outcome is reported only when `report` is called. */

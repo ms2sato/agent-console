@@ -119,6 +119,7 @@ describe('reply_to_inbound_webhook', () => {
     app.route(
       '',
       createMcpApp({
+        isManagedSession: () => false,
         sessionManager,
         repositoryManager,
         agentManager,

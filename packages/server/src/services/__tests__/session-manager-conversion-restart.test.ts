@@ -3,7 +3,7 @@
  * killed until the restart path has decided whether the new CLI is held. Each
  * test stops the restart on a promise it controls and acts inside the window.
  */
-import { describe, it, expect, beforeEach, spyOn } from 'bun:test';
+import { describe, it, expect, spyOn } from 'bun:test';
 import {
   h,
   EMBEDDED_DEF,
@@ -112,16 +112,6 @@ async function restartStopped(point: Point, sessionId: string, workerId: string,
   };
 }
 
-/**
- * Let two restarts of one worker overlap. The lifecycle manager refuses the
- * second one, so the hold's own handling of such an overlap is only reachable
- * with that gate taken out.
- */
-function allowOverlappingRestarts() {
-  const lifecycle = h.manager['workerLifecycleManager'];
-  spyOn(lifecycle, 'runExclusiveRestart').mockImplementation((_sessionId, _workerId, restart) => restart());
-}
-
 /** Keep every settle pause open until the test ends it. */
 function stopSettlePauses() {
   const waiting: Array<() => void> = [];
@@ -202,7 +192,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
         const delivered = await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('INSIDE'));
         const current = internalAgent(session.id, workerId).pty as MockPty | null;
 
-        expect(delivered).toEqual({ ok: true, deferred: true });
+        expect(delivered).toEqual({ ok: true, deferred: 'held' });
         expect(occurrences([oldPty], 'INSIDE')).toBe(0);
         if (current) expect(occurrences([current], 'INSIDE')).toBe(0);
         expect(marks()).toBe(1);
@@ -456,7 +446,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       expect(marks()).toBe(1);
       expect(await h.manager.deliverWorkerNotification(sessionId, workerId, timerParams('INSIDE'))).toEqual({
         ok: true,
-        deferred: true,
+        deferred: 'held',
       });
       await expect(h.manager.sendMessage(sessionId, null, workerId, 'too early')).rejects.toThrow(
         CONVERSION_HOLD_REFUSAL,
@@ -483,32 +473,65 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       });
     }
 
-    const lateFlushes = [
+    // The order a later restart can reach: it takes the mark while the first flush
+    // waits for the rows, and is over before they arrive.
+    //
+    // Reach, measured by mutating the hold: with the worker-identity return
+    // before the hold is created removed, this test fails.
+    it("opens no hold when the second restart's mark went to a hold", async () => {
+      const { session, workerId } = await storedNotHeld();
+      const lookup = lookups['reading the stored rows']();
+      await h.manager.restartAgentWorker(session.id, workerId, 'fresh');
+      await lookup.reached;
+      await h.manager.restartAgentWorker(session.id, workerId, 'fresh');
+      await until(() => marks() === 0);
+      expect(holdState().isHeld(session.id, workerId)).toBe(true);
+
+      lookup.open();
+      await settle();
+      expect(holdState().isHeld(session.id, workerId)).toBe(true);
+      expect(notices(ptyOf(session.id, workerId))).toEqual([]);
+
+      await releaseNewHold(session.id, workerId);
+      expect(occurrences([ptyOf(session.id, workerId)], 'CONVERSION-NOTICE')).toBe(1);
+      expect(marks()).toBe(0);
+    });
+
+    // A later restart that fails after its kill installs no worker: the session
+    // still holds the first restart's one, without a terminal.
+    //
+    // Reach, measured by mutating the hold:
+    // - both "worker is gone" checks removed (in `start` and `evaluate`): "leaves
+    //   no hold and keeps the rows ... and the gate applies" fails.
+    // - `abortRestart` leaving the mark: both of these fail.
+    // - `abortRestart` not remembering the worker: "... and the gate does not
+    //   apply" fails.
+    const failedRestarts = [
       ['the gate applies', storedNotHeld],
       ['the gate does not apply', sharedWithoutConversion],
     ] as const;
 
-    for (const [when, setup] of lateFlushes) {
-      // #2494: the path this test drives is not reachable through the public entry.
-      it(`leaves the second restart's mark alone when the first flush starts after it, and ${when}`, async () => {
-        allowOverlappingRestarts();
+    for (const [when, setup] of failedRestarts) {
+      it(`leaves no hold and keeps the rows when the second restart failed after its kill and ${when}`, async () => {
         const { session, workerId } = await setup();
-        const first = await restartStopped(POINTS[1], session.id, workerId);
+        const lookup = lookups['reading the stored rows']();
+        await h.manager.restartAgentWorker(session.id, workerId, 'fresh');
+        await lookup.reached;
         const second = await restartStopped(POINTS[0], session.id, workerId);
+        await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('INSIDE'));
+        second.fail(new Error('spawn failed'));
+        await expect(second.restart).rejects.toThrow('spawn failed');
+        const kept = (await rowsOf(session.id)).length;
 
-        first.release();
-        await first.restart;
+        lookup.open();
         await settle();
-        await expectWindowIntact(session.id, workerId);
+        expect(holdState().isHeld(session.id, workerId)).toBe(false);
+        expect(internalAgent(session.id, workerId).pty).toBeNull();
+        expect(await rowsOf(session.id)).toHaveLength(kept);
+        expect(marks()).toBe(0);
 
-        second.release();
-        await second.restart;
-        if (setup === storedNotHeld) {
-          await releaseNewHold(session.id, workerId);
-        } else {
-          await becomeReady(session.id, workerId, 1);
-          await until(() => marks() === 0);
-        }
+        await h.manager.restartAgentWorker(session.id, workerId, 'fresh');
+        await releaseNewHold(session.id, workerId);
         expect(occurrences([ptyOf(session.id, workerId)], 'action=INSIDE')).toBe(1);
         expect(marks()).toBe(0);
       });
@@ -525,92 +548,6 @@ describe('SessionManager: the restart window of the conversion hold', () => {
 
       await until(async () => (await rowsOf(session.id)).length === 0);
       await until(() => marks() === 0);
-      expect(occurrences([ptyOf(session.id, workerId)], 'action=ONE')).toBe(1);
-    });
-  });
-
-  describe('a second restart that is over before the first installs its worker', () => {
-    beforeEach(allowOverlappingRestarts);
-
-    /**
-     * The first restart's worker, the live one, is held and gets what is stored once.
-     *
-     * Reach, measured by mutating the hold and running these four tests:
-     * - `isHeld` returns false: the `isHeld` assertion fails in both
-     *   "went to a hold" tests and in "failed after its kill"; the replay test
-     *   fails one line earlier, at the listener wait.
-     * - `isHeld` is keyed by worker id, so it does not say which worker the hold
-     *   is on. With the flush standing down whenever its mark is gone, it still
-     *   passes in both "went to a hold" tests (the second restart's hold answers);
-     *   the listener wait on the live worker is what fails there.
-     * - nothing stored (deferred assertion disabled): the 'action=LATE' line
-     *   fails in all four.
-     * - nothing refused (refusal assertion disabled): the 'too early' line fails
-     *   in all four.
-     * - stored rows typed when the hold is created: the `storedEarlier` line
-     *   fails in "failed after its kill", the one test that passes it.
-     */
-    async function expectLiveWorkerGated(
-      sessionId: string,
-      workerId: string,
-      first: Awaited<ReturnType<typeof restartStopped>>,
-      storedEarlier: string[] = [],
-    ) {
-      first.release();
-      await first.restart;
-      await until(() => listeners(sessionId, workerId) >= 1);
-      expect(holdState().isHeld(sessionId, workerId)).toBe(true);
-      expect(await h.manager.deliverWorkerNotification(sessionId, workerId, timerParams('LATE'))).toEqual({
-        ok: true,
-        deferred: true,
-      });
-      await expect(h.manager.sendMessage(sessionId, null, workerId, 'too early')).rejects.toThrow(
-        CONVERSION_HOLD_REFUSAL,
-      );
-      const beforeRelease = ptyOf(sessionId, workerId).writtenData.join('');
-      expect(beforeRelease).not.toContain('action=LATE');
-      expect(beforeRelease).not.toContain('too early');
-      for (const text of storedEarlier) expect(beforeRelease).not.toContain(text);
-      await releaseNewHold(sessionId, workerId);
-      expect(occurrences([ptyOf(sessionId, workerId)], 'action=LATE')).toBe(1);
-      expect(marks()).toBe(0);
-    }
-
-    for (const [who, setup] of gated) {
-      // #2494: the path this test drives is not reachable through the public entry.
-      it(`${who}: gates the live worker when the second restart's mark went to a hold`, async () => {
-        const { session, workerId } = await setup();
-        const first = await restartStopped(POINTS[0], session.id, workerId);
-        await h.manager.restartAgentWorker(session.id, workerId, 'fresh');
-        await until(() => marks() === 0);
-
-        await expectLiveWorkerGated(session.id, workerId, first);
-      });
-    }
-
-    // #2494: the path this test drives is not reachable through the public entry.
-    it("gates the live worker when the second restart's mark ended in a replay", async () => {
-      const { session, workerId } = await held();
-      const other = await registerOtherAgent();
-      const first = await restartStopped(POINTS[0], session.id, workerId);
-      await h.manager.restartAgentWorker(session.id, workerId, 'fresh', other);
-      await becomeReady(session.id, workerId, 1);
-      await until(async () => (await rowsOf(session.id)).length === 0);
-      await until(() => marks() === 0);
-
-      await expectLiveWorkerGated(session.id, workerId, first);
-    });
-
-    // #2494: the path this test drives is not reachable through the public entry.
-    it('gates the live worker when the second restart failed after its kill', async () => {
-      const { session, workerId } = await sharedWithoutConversion();
-      const first = await restartStopped(POINTS[0], session.id, workerId);
-      await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('ONE'));
-      spyOn(h.manager as unknown as Blockable, 'getRepositoryEnvVars').mockRejectedValueOnce(new Error('spawn failed'));
-      await expect(h.manager.restartAgentWorker(session.id, workerId, 'fresh')).rejects.toThrow('spawn failed');
-      expect(marks()).toBe(0);
-
-      await expectLiveWorkerGated(session.id, workerId, first, ['action=ONE']);
       expect(occurrences([ptyOf(session.id, workerId)], 'action=ONE')).toBe(1);
     });
   });
@@ -645,7 +582,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
         expect(notices(pty)).toHaveLength(1);
         expect(await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('THREE'))).toEqual({
           ok: true,
-          deferred: true,
+          deferred: 'held',
         });
         pauses.next();
         await until(() => pauses.waiting.length === 1);
@@ -670,6 +607,8 @@ describe('SessionManager: the restart window of the conversion hold', () => {
       for (const params of [timerParams('ONE'), message('TWO'), timerParams('THREE')]) {
         await h.manager.deliverWorkerNotification(session.id, workerId, params);
       }
+      // A notice sent while the one before waits for its Enter is written after it.
+      await until(() => notices(pty).length === 6);
       expect(untimed(replayed)).toEqual(untimed(notices(pty).slice(3)));
       expect(pty.writtenData.join('')).not.toContain('too early');
     });
@@ -733,7 +672,7 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     expect(await rowsOf(session.id)).toHaveLength(1);
     expect(notify).not.toHaveBeenCalled();
 
-    await h.manager.pauseSession(session.id);
+    await h.manager.pauseSession(session.id, 'user');
     await h.manager.resumeSession(session.id);
 
     await until(async () => (await rowsOf(session.id)).length === 0);
@@ -761,8 +700,11 @@ describe('SessionManager: the restart window of the conversion hold', () => {
     await h.manager.deliverWorkerNotification(session.id, workerId, timerParams('INSIDE'));
 
     expect(inside).toHaveLength(1);
+    // The second one may wait for the first one's Enter.
+    await until(() => notices(pty).length === 2);
     expect(untimed(notices(pty))).toEqual(untimed([inside[0], inside[0]]));
-    expect(await rowsOf(session.id)).toHaveLength(0);
+    // The row goes once the Enter has been written.
+    await until(async () => (await rowsOf(session.id)).length === 0);
     expect(readLive).not.toHaveBeenCalled();
   });
 });

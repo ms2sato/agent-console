@@ -210,6 +210,7 @@ describe('E2E: Compaction shipping path (single-user, openai-api engine)', () =>
       // as fatal, so the REAL /mcp app has to be mounted even though this
       // test exercises no MCP tool of its own.
       const mcpApp = createMcpApp({
+        isManagedSession: () => false,
         sessionManager: ctx.sessionManager,
         repositoryManager: ctx.repositoryManager,
         agentManager: ctx.agentManager,

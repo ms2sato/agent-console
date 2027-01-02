@@ -88,6 +88,7 @@ describe('delete_html_artifact', () => {
     omitSharedAccountRegistry?: boolean;
   }): Promise<void> {
     const mcpApp = createMcpApp({
+      isManagedSession: () => false,
       sessionManager,
       repositoryManager,
       agentManager,
@@ -596,6 +597,7 @@ describe('delete_html_artifact', () => {
         },
       };
       const mcpApp = createMcpApp({
+        isManagedSession: () => false,
         sessionManager,
         repositoryManager,
         agentManager,

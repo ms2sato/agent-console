@@ -64,3 +64,21 @@ describe('checkPauseResumeRelationship (pure helper)', () => {
     expect(checkPauseResumeRelationship(target, 'parent-1', [])).toBeNull();
   });
 });
+
+describe('checkPauseResumeRelationship for restart_agent', () => {
+  const target = { id: 'child', parentSessionId: 'parent', type: 'worktree' as const, repositoryId: 'repo' };
+
+  it('allows the parent and a designated Orchestrator', () => {
+    expect(checkPauseResumeRelationship(target, 'parent', [], 'restart_agent')).toBeNull();
+    expect(checkPauseResumeRelationship(target, 'boss', ['boss'], 'restart_agent')).toBeNull();
+  });
+
+  it('words the self and the relationship refusals for a restart', () => {
+    expect(checkPauseResumeRelationship(target, 'child', ['child'], 'restart_agent')).toBe(
+      'A session cannot restart itself (session: child): use restart_all_agents or ask a person',
+    );
+    expect(checkPauseResumeRelationship(target, 'other', [], 'restart_agent')).toContain(
+      'may not restart the agent of session child',
+    );
+  });
+});

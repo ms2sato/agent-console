@@ -98,7 +98,7 @@
  *   2  bad usage / the smoke could not run (server failed to boot, git
  *      commands failed, etc.)
  */
-import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, realpathSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -277,6 +277,36 @@ function readOutputFileSafe(p: string): string {
   }
 }
 
+/** The paused digest as an agent received it: its header line, and the read-more path the line carries. */
+export interface ReceivedDigest {
+  header: string;
+  readMorePath: string | undefined;
+}
+
+/**
+ * The digest among the user messages in the transcripts of the Claude Code agent working in `cwd`.
+ * The terminal is not read for this: the agent redraws its screen and wraps a long path across
+ * lines. A shell writes no transcript, so a digest typed where no agent started is not found.
+ */
+export function findDigestInTranscripts(configDir: string, cwd: string): ReceivedDigest | undefined {
+  const projectsDir = path.join(configDir, 'projects');
+  if (!existsSync(projectsDir)) return undefined;
+  for (const file of new Bun.Glob('*/*.jsonl').scanSync({ cwd: projectsDir, absolute: true })) {
+    for (const line of readOutputFileSafe(file).split('\n')) {
+      let entry: { type?: unknown; cwd?: unknown; message?: { content?: unknown } } | null;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue; // A blank line, or one still being written.
+      }
+      if (entry?.type !== 'user' || entry.cwd !== cwd || typeof entry.message?.content !== 'string') continue;
+      const header = /^\[internal:paused-digest\] .*$/m.exec(entry.message.content)?.[0];
+      if (header !== undefined) return { header, readMorePath: /\bpath=(\S+)/.exec(header)?.[1] };
+    }
+  }
+  return undefined;
+}
+
 async function main(): Promise<void> {
   // NODE_ENV-sensitive (Issue #1289), same reasoning as
   // `check-webhook-issue-label-routing.ts`: this smoke boots the real
@@ -295,7 +325,8 @@ async function main(): Promise<void> {
 
   process.chdir(REPO_ROOT);
 
-  const scratchRoot = mkdtempSync(path.join(os.tmpdir(), 'agent-console-mcp-pause-resume-smoke-'));
+  // The physical path: an agent records its cwd resolved, and the temp folder can be a symlink.
+  const scratchRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'agent-console-mcp-pause-resume-smoke-')));
   const disposableHome = path.join(scratchRoot, 'home');
   const worktreePDir = path.join(scratchRoot, 'worktree-p');
   // C's worktree, unlike P's and U's, is removed via `remove_worktree` in
@@ -422,7 +453,7 @@ async function main(): Promise<void> {
     const { SessionDataPathResolver } = await import('../../packages/server/src/lib/session-data-path-resolver.ts');
     const { WORKER_OUTPUT_FLUSH_INTERVAL } = (await import('../../packages/server/src/lib/server-config.ts')).serverConfig;
     const dbPath = configModule.getDbPath();
-    const { Database: BunDatabase } = await import('bun:sqlite');
+    const { openSmokeDatabase } = await import('./smoke-database.js');
 
     // -----------------------------------------------------------------
     // Repository registration + sessions P, C (child of P), U.
@@ -448,7 +479,7 @@ async function main(): Promise<void> {
     // to the same (non-WAL) database file at this point.
     for (let attempt = 0; ; attempt++) {
       try {
-        const writeHandle = new BunDatabase(dbPath);
+        const writeHandle = openSmokeDatabase(dbPath, 'write');
         try {
           writeHandle
             .query('INSERT INTO worktrees (id, repository_id, path, index_number, created_at) VALUES (?, ?, ?, ?, ?)')
@@ -501,7 +532,7 @@ async function main(): Promise<void> {
     // path-resolution helpers the server uses, so this can never drift
     // from what the server actually wrote.
     async function resolveWorkerOutputPath(sessionId: string, workerId: string): Promise<string> {
-      const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+      const sqliteHandle = openSmokeDatabase(dbPath);
       try {
         const row = sqliteHandle
           .query('SELECT data_scope, data_scope_slug FROM sessions WHERE id = ?')
@@ -518,7 +549,7 @@ async function main(): Promise<void> {
     console.log(`==> C's worker output file: ${outputPathC}`);
 
     function readSessionRow(sessionId: string): { paused_at: string | null; server_pid: number | null } {
-      const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+      const sqliteHandle = openSmokeDatabase(dbPath);
       try {
         const row = sqliteHandle
           .query('SELECT paused_at, server_pid FROM sessions WHERE id = ?')
@@ -543,7 +574,7 @@ async function main(): Promise<void> {
     async function sessionRowExists(sessionId: string): Promise<boolean> {
       for (let attempt = 0; ; attempt++) {
         try {
-          const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+          const sqliteHandle = openSmokeDatabase(dbPath);
           try {
             const row = sqliteHandle.query('SELECT id FROM sessions WHERE id = ?').get(sessionId);
             return row !== null;
@@ -559,7 +590,7 @@ async function main(): Promise<void> {
     }
 
     function countDeferredRows(sessionId: string, workerId: string): number {
-      const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+      const sqliteHandle = openSmokeDatabase(dbPath);
       try {
         const row = sqliteHandle
           .query('SELECT COUNT(*) as c FROM deferred_worker_notifications WHERE session_id = ? AND worker_id = ?')
@@ -574,7 +605,7 @@ async function main(): Promise<void> {
     async function queryRows<T>(sql: string, ...params: string[]): Promise<T[]> {
       for (let attempt = 0; ; attempt++) {
         try {
-          const sqliteHandle = new BunDatabase(dbPath, { readonly: true });
+          const sqliteHandle = openSmokeDatabase(dbPath);
           try {
             return sqliteHandle.query(sql).all(...params) as T[];
           } finally {
@@ -851,18 +882,8 @@ async function main(): Promise<void> {
     const rowAfterResume = readSessionRow(sessionC.id);
     expect(rowAfterResume.paused_at === null, 'SCENARIO 5: C\'s row has paused_at NULL after resume', JSON.stringify(rowAfterResume));
 
-    // The digest is delivered only after `SessionManager.waitForWorkerReady`
-    // resolves for the revived PTY worker, which has its own cap at
-    // `WORKER_READY_CAP_MS` (60s) if the agent-agnostic output-quiet
-    // heuristic never settles (e.g. `claude --resume` against a
-    // conversation id with no actual local history, in this environment).
-    // Wait comfortably past that cap (plus PTY write time and the output
-    // flush interval) rather than guessing a shorter bound (N3, Issue
-    // #2315 follow-up: raised from 75s to 150s -- the readiness gate will
-    // very likely always hit its full 60s cap for this fixture, since no
-    // real agent TUI frame ever arrives to satisfy the byte-floor+settle-
-    // window path; that is expected, not a bug, and is exactly why the
-    // margin matters).
+    // The digest is typed only once the revived worker is ready, or after the server's own cap
+    // (60s) when it never looks ready, so the wait here is well past that cap.
     //
     // CodeRabbit (check-mcp-pause-resume.ts:607b): search the FULL output
     // after resume here, not a `baselineOutputC.length`-sliced region -- if
@@ -880,39 +901,23 @@ async function main(): Promise<void> {
     const afterDigest = readOutputFileSafe(outputPathC);
     expect(digestFound, 'SCENARIO 5: C\'s worker output file gains the [internal:paused-digest] notification text', afterDigest.slice(baselineOutputC.length).slice(0, 500));
 
-    // CodeRabbit (check-mcp-pause-resume.ts:607a): the header tag alone
-    // would also pass if the digest's BODY were empty (the queued
-    // send_session_message entry missing entirely). Require the sent
-    // message's own file reference to appear within an `[internal:message]`
-    // entry, not merely the header.
-    //
-    // This reads the read-more file (`composeDeferredReadMore`'s output,
-    // same renderEntry format as the digest body -- docs/design/session-
-    // pause-resume.md's "Notifications ... are deferred, not dropped"
-    // section), whose path this run's own header carries (`path=...`),
-    // rather than searching C's PTY output for the digest's BODY text.
-    // Measured on this fixture: `claude --resume` finds no local
-    // conversation history (expected here -- SCENARIO 5's own comment
-    // above), so the agent-worker PTY falls back to a bare login shell,
-    // and that shell's canonical-mode line discipline consumes the
-    // digest's internal soft-newlines (LF, meant for a real TUI's
-    // multi-line input box) as line-submits before the delayed CR ever
-    // arrives -- the body text never reaches the output file at all, even
-    // though the real production flush composed and delivered it
-    // correctly (confirmed directly against the read-more file below).
-    // The header tag's own `path=` field is produced by the SAME
-    // composePausedDigest call as the body this is standing in for, so an
-    // empty-entries bug would still show up here (as `count: 0` with no
-    // entries), just not through the PTY echo.
-    const readMorePathMatch = /\[internal:paused-digest\][^\n]*\bpath=(\S+)/.exec(afterDigest);
-    const readMorePath = readMorePathMatch?.[1];
+    // The header tag alone would also pass with an empty digest, so SCENARIO 3's own message
+    // must be listed in the read-more file the received header points to.
+    let received: ReceivedDigest | undefined;
+    await waitFor(
+      () => (received = findDigestInTranscripts(claudeConfigDir, worktreeCDir)) !== undefined,
+      60_000,
+      "the resumed agent's transcript gaining the [internal:paused-digest] message",
+    );
+    expect(received !== undefined, "SCENARIO 5: the resumed agent on C received the digest as a message (its own transcript)");
+    const readMorePath = received?.readMorePath;
     const readMoreContent = readMorePath ? readOutputFileSafe(readMorePath) : '';
     const digestCarriesTheMessage =
-      digestFound && !!readMorePath && readMoreContent.includes('[internal:message]') && readMoreContent.includes(sentMessagePath);
+      !!readMorePath && readMoreContent.includes('[internal:message]') && readMoreContent.includes(sentMessagePath);
     expect(
       digestCarriesTheMessage,
       "SCENARIO 5: the digest's read-more file contains an [internal:message] entry referencing SCENARIO 3's own message, not just the header tag",
-      `readMorePath=${readMorePath} sentMessagePath=${sentMessagePath}`,
+      `header=${received?.header} sentMessagePath=${sentMessagePath}`,
     );
 
     if (!digestFound || !digestCarriesTheMessage) {

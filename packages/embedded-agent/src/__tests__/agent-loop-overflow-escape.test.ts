@@ -63,7 +63,7 @@
  *       -> 1 fail, alone: 'a cancel during the escape issues NO provider
  *          request after it'. It fails as **4 provider calls instead of 3** --
  *          the fourth being `compact('manual')`, fired because
- *          `settleCompactionAtTurnBoundary` discards a booked reservation
+ *          `takeBoundaryCompaction` discards a booked reservation
  *          only on 'canceled'. That is the billed request, observed rather
  *          than argued.
  *
@@ -313,7 +313,7 @@ describe('mid-turn context-overflow escape', () => {
 
   it('a cancel during the escape issues NO provider request after it -- not merely the right ending label', async () => {
     // The consequence, pinned directly. The ending label is a PROXY for it:
-    // `settleCompactionAtTurnBoundary` discards a `Compact` reservation only
+    // `takeBoundaryCompaction` discards a `Compact` reservation only
     // on 'canceled', so an 'error' ending leaves it booked and the boundary
     // runs `compact('manual')` -- a provider request issued after the user
     // cancelled, and billed.

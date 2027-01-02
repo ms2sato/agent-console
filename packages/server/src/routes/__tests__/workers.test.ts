@@ -1767,7 +1767,7 @@ describe('Workers API', () => {
       const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementationOnce(async (target, params) => {
         reached.resolve();
         await gate.promise;
-        await activate(target, params);
+        return activate(target, params);
       });
       const restart = async (body: object) =>
         app.request(`/api/sessions/${session.id}/workers/${worker!.id}/restart`, {

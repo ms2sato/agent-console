@@ -318,6 +318,7 @@ async function main(): Promise<void> {
   // script drives goes through `sessionManager` directly -- the same entry
   // point the WebSocket route calls.
   const mcpDeps: McpDependencies = {
+    isManagedSession: () => false,
     sessionManager: ctx.sessionManager,
     repositoryManager: ctx.repositoryManager,
     agentManager: ctx.agentManager,

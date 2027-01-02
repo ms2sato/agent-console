@@ -369,7 +369,9 @@ async function main(): Promise<void> {
       resolveDisableClaudeAiConnectors: async () => false,
       deliverWorkerNotification: async () => ({ ok: true as const }),
       isSessionPausing: () => false,
+      deletionMark: { isWorkerDeleted: () => false, isWorkerDeletionFinished: () => false },
       onWorkerReady: () => {},
+      onWorkerIdle: () => {},
       storeNotificationForPausingSession: async () => false,
     });
 

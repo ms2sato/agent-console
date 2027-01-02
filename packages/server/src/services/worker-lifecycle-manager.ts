@@ -30,12 +30,11 @@ import type { EmbeddedAgentEngineParameterCapabilities } from '@agent-console/sh
 import type {
   InternalAgentWorker,
   InternalWorker,
-  InternalPtyWorker,
   WorkerCallbacks,
 } from './worker-types.js';
 import { isInternalPtyWorker, isStreamWorker } from './worker-types.js';
 import type { InternalSession } from './internal-types.js';
-import { ActivationSupersededError, type InputOrigin, type WorkerManager } from './worker-manager.js';
+import { ActivationSupersededError, nullIfSuperseded, type InputOrigin, type WorkerManager } from './worker-manager.js';
 import type { Kysely } from 'kysely';
 import type { Database } from '../database/schema.js';
 import type { JobQueue } from '../jobs/index.js';
@@ -43,7 +42,8 @@ import { JOB_TYPES } from '../jobs/index.js';
 import { CLAUDE_CODE_AGENT_ID } from './agent-manager.js';
 import type { AgentManager } from './agent-manager.js';
 import type { EmbeddedAgentManager } from './embedded-agent-manager.js';
-import { ValidationError, SessionDeletingError, SessionPausingError, WorkerRestartInProgressError } from '../lib/errors.js';
+import { ValidationError, SessionDeletingError, SessionPausingError, ServerStoppingError, WorkerRestartInProgressError } from '../lib/errors.js';
+import { TemplateExpansionError } from '../lib/template.js';
 import type { SessionSaveGate } from './session-save-gate.js';
 import {
   validateEmbeddedAgentParameterOverride,
@@ -123,6 +123,8 @@ export interface WorkerLifecycleDeps {
    * A no-op for a worker that was never activated.
    */
   deactivateEmbeddedAgentWorker: (sessionId: string, workerId: string) => Promise<void>;
+  /** Run `run` with no start of this worker object going on (a conversion is replacing it). */
+  whileReplacingEmbeddedAgentWorker: <T>(worker: InternalWorker, run: () => Promise<T>) => Promise<T>;
   /** Drop the notifications kept for this worker's next activation. */
   discardHeldEmbeddedNotifications: (workerId: string) => void;
   /**
@@ -141,6 +143,8 @@ export interface WorkerLifecycleDeps {
   pathExists: (path: string) => Promise<boolean>;
   getSession: (sessionId: string) => InternalSession | undefined;
   persistSession: (session: InternalSession, executor?: Kysely<Database>) => Promise<void>;
+  /** Store the conversation the worker's terminal is in, before it is stopped. Bounded; never rejects. */
+  adoptCurrentConversation?: (session: InternalSession, worker: InternalAgentWorker) => Promise<void>;
   /** Counts a worker removal as one save of its session, so a pause waits for all of it. */
   saveGate: Pick<SessionSaveGate, 'track'>;
   getRepositoryEnvVars: (sessionId: string) => Promise<Record<string, string>>;
@@ -193,7 +197,13 @@ export interface WorkerLifecycleDeps {
  *   Used to notify clients about server restart so they can invalidate cached state.
  */
 export type RestoreWorkerResult =
-  | { success: true; worker: { type: 'agent' | 'terminal' }; wasRestored: boolean }
+  | {
+      success: true;
+      worker: { type: 'agent' | 'terminal' };
+      wasRestored: boolean;
+      /** The activation this call made attached the session's initial prompt. */
+      initialPromptAttached: boolean;
+    }
   | { success: false; errorCode: WorkerErrorCode; message: string };
 
 /** Above this age a restart still in flight is logged as a warning when it refuses another. */
@@ -214,6 +224,11 @@ export class WorkerLifecycleManager {
   private readonly restartsInFlight = new Map<string, RestartInFlight>();
 
   constructor(private deps: WorkerLifecycleDeps) {}
+
+  /** Whether a restart of the worker is in flight. */
+  isRestartInFlight(sessionId: string, workerId: string): boolean {
+    return this.restartsInFlight.has(restartKey(sessionId, workerId));
+  }
 
   /**
    * Run a restart of one worker, or throw `WorkerRestartInProgressError` while
@@ -241,6 +256,26 @@ export class WorkerLifecycleManager {
     } finally {
       this.restartsInFlight.delete(key);
       settled.resolve();
+    }
+  }
+
+  private isDeletedWorker(sessionId: string, workerId: string): boolean {
+    const session = this.deps.getSession(sessionId);
+    return session !== undefined && this.deps.workerManager.isWorkerDeleted(session, workerId);
+  }
+
+  /** Remove the output files a restart created for a worker whose deletion has finished. Never throws. */
+  private async deleteRestartOutput(
+    session: InternalSession,
+    workerId: string,
+    resolver: SessionDataPathResolver,
+  ): Promise<void> {
+    if (!this.deps.workerManager.isWorkerDeletionFinished(session, workerId)) return;
+    const sessionId = session.id;
+    try {
+      await this.deps.workerOutputFileManager.deleteWorkerOutput(sessionId, workerId, resolver);
+    } catch (err) {
+      logger.warn({ sessionId, workerId, err }, 'Failed to delete the output of a deleted worker');
     }
   }
 
@@ -460,12 +495,14 @@ export class WorkerLifecycleManager {
       });
     }
 
+    // No wait from the spawn to here: a pause or a deletion begun in between would miss this terminal. Adding one needs a re-check.
     session.workers.set(workerId, worker);
 
     // Initialize output file immediately for PTY workers (agent/terminal)
     // This prevents race conditions where WebSocket connects before any output is buffered.
     // Record the worker's already-minted epoch in the manifest so history reads
     // and live output messages carry the same generation identifier (§3.4).
+    // No wait between the set above and this call: it takes the output lock, so a deletion's cleanup queues behind it.
     if (worker.type === 'agent' || worker.type === 'terminal') {
       worker.epoch = await this.deps.workerOutputFileManager.initializeWorkerOutput(
         sessionId,
@@ -491,91 +528,6 @@ export class WorkerLifecycleManager {
     return session?.workers.get(workerId);
   }
 
-  /**
-   * Get a worker that is ready for PTY operations.
-   * If the worker exists but PTY is not activated (after server restart),
-   * this method will activate the PTY before returning the worker.
-   * Returns null if worker doesn't exist or activation fails.
-   */
-  async getAvailableWorker(sessionId: string, workerId: string): Promise<InternalPtyWorker | null> {
-    const session = this.deps.getSession(sessionId);
-    if (!session) return null;
-
-    const worker = session.workers.get(workerId);
-    if (!worker) return null;
-
-    // Non-PTY workers (git-diff, file-viewer, embedded-agent) have no PTY to activate here.
-    if (worker.type === 'git-diff' || worker.type === 'file-viewer' || worker.type === 'embedded-agent') return null;
-
-    // If PTY is already active, return the worker
-    if (worker.pty) {
-      return worker;
-    }
-
-    // PTY is not active - need to activate it
-    // SECURITY: Verify session's locationPath still exists before activating
-    const pathExistsResult = await this.deps.pathExists(session.locationPath);
-    if (!pathExistsResult) {
-      logger.warn({ sessionId, workerId, locationPath: session.locationPath }, 'Cannot activate worker: session path no longer exists');
-      return null;
-    }
-
-    const repositoryEnvVars = await this.deps.getRepositoryEnvVars(sessionId);
-    const repositoryId = session.type === 'worktree' ? session.repositoryId : undefined;
-    const resolver = this.deps.getPathResolver(session);
-    const username = await this.deps.resolveSpawnUsername(session.createdBy);
-
-    // Activate PTY based on worker type
-    if (worker.type === 'agent') {
-      const effectiveAgentId = this.resolveEffectiveAgentId(worker.agentId, { sessionId, workerId });
-      // Reviving an already-existing worker (not a fresh start): the
-      // conversation always continues, same as restoreWorker / resume.
-      const startupIntent = resolveStartupIntent('continue', {
-        deliverInitialPromptOnActivation: worker.deliverInitialPromptOnActivation,
-        initialPrompt: session.initialPrompt,
-        initialPromptDelivered: session.initialPromptDelivered,
-      });
-      await this.deps.workerManager.activateAgentWorkerPty(worker, {
-        session,
-        sessionId,
-        locationPath: session.locationPath,
-        repositoryEnvVars,
-        username,
-        resolver,
-        agentId: effectiveAgentId,
-        startupIntent,
-        repositoryId,
-        context: {
-          parentSessionId: session.parentSessionId,
-          parentWorkerId: session.parentWorkerId,
-          templateVars: session.templateVars,
-          // Re-emit the SSH_AUTH_SOCK fallback on lazy activation.
-          sshAuthSockFallback: session.sshAuthSockFallback,
-        },
-        revived: true,
-        createdByUserId: session.createdBy,
-      });
-    } else {
-      await this.deps.workerManager.activateTerminalWorkerPty(worker, {
-        session,
-        sessionId,
-        locationPath: session.locationPath,
-        repositoryEnvVars,
-        username,
-        resolver,
-        revived: true,
-      });
-    }
-
-    await this.deps.persistSession(session);
-    logger.info({ workerId, sessionId, workerType: worker.type }, 'Worker PTY activated');
-
-    // Broadcast session-updated since activationState may have changed
-    this.deps.getSessionLifecycleCallbacks()?.onSessionUpdated?.(this.deps.toPublicSession(session));
-
-    return worker;
-  }
-
   async deleteWorker(sessionId: string, workerId: string): Promise<boolean> {
     const session = this.deps.getSession(sessionId);
     if (!session) return false;
@@ -583,6 +535,21 @@ export class WorkerLifecycleManager {
     const worker = session.workers.get(workerId);
     if (!worker) return false;
 
+    // Marked before the first await: a start or restart still running for this id gives way.
+    this.deps.workerManager.markWorkerDeleted(session, workerId);
+    try {
+      return await this.deleteMarkedWorker(session, worker);
+    } finally {
+      // Still there: the deletion failed. Gone: the mark stays, ids are never reused.
+      if (session.workers.has(workerId)) this.deps.workerManager.unmarkWorkerDeleted(session, workerId);
+      else this.deps.workerManager.markWorkerDeleted(session, workerId);
+    }
+  }
+
+  /** The body of {@link deleteWorker}. */
+  private async deleteMarkedWorker(session: InternalSession, worker: InternalWorker): Promise<boolean> {
+    const sessionId = session.id;
+    const workerId = worker.id;
     const resolver = this.deps.getPathResolver(session);
 
     // The output-cleanup job to schedule with the session write below; stays
@@ -730,9 +697,10 @@ export class WorkerLifecycleManager {
     branch?: string,
     beforeKill?: BeforeAgentWorkerKill
   ): Promise<Worker | null> {
-    return this.runExclusiveRestart(sessionId, workerId, () =>
-      this.restartAsTerminalAgent(sessionId, workerId, startupPreference, agentId, branch, beforeKill),
-    );
+    return this.runExclusiveRestart(sessionId, workerId, async () => {
+      if (this.isDeletedWorker(sessionId, workerId)) return null;
+      return this.restartAsTerminalAgent(sessionId, workerId, startupPreference, agentId, branch, beforeKill);
+    });
   }
 
   /** The body of {@link restartAgentWorker}. */
@@ -744,6 +712,10 @@ export class WorkerLifecycleManager {
     branch?: string,
     beforeKill?: BeforeAgentWorkerKill
   ): Promise<Worker | null> {
+    // The startup intent below reads the prompt state that an agent exit may still be deciding.
+    const exitWork = this.deps.workerManager.pendingExitWork(workerId);
+    if (exitWork) await exitWork;
+
     const session = this.deps.getSession(sessionId);
     if (!session) return null;
 
@@ -774,17 +746,6 @@ export class WorkerLifecycleManager {
     }
 
     if (existingWorker.type !== 'agent') return null;
-
-    // Resolve the startup intent once, from the still-live
-    // existingWorker/session state, BEFORE the worker is killed/recreated
-    // below (preserving the pre-refactor shouldRedeliverInitialPrompt gate's
-    // TOCTOU position). The resolved value is threaded to every downstream
-    // consumer of this restart flow; nothing re-derives it.
-    const startupIntent = resolveStartupIntent(startupPreference, {
-      deliverInitialPromptOnActivation: existingWorker.deliverInitialPromptOnActivation,
-      initialPrompt: session.initialPrompt,
-      initialPromptDelivered: session.initialPromptDelivered,
-    });
 
     // Resolve agent ID: use provided agentId or fall back to existing
     const workerAgentId = agentId ?? existingWorker.agentId;
@@ -817,7 +778,34 @@ export class WorkerLifecycleManager {
     // prerequisite must be resolved before the destructive kill below.
     const resolver = this.deps.getPathResolver(session);
 
-    // Kill existing worker. Nothing may be awaited between the hook and the kill.
+    // A restart that continues takes the conversation the old terminal is in now.
+    const continues =
+      !isAgentChanged &&
+      resolveStartupIntent(startupPreference, {
+        deliverInitialPromptOnActivation: existingWorker.deliverInitialPromptOnActivation,
+        initialPrompt: session.initialPrompt,
+        initialPromptDelivered: session.initialPromptDelivered,
+      }) === 'continue';
+    if (continues) await this.deps.adoptCurrentConversation?.(session, existingWorker);
+
+    // The old agent can end by itself during the awaits above, and its exit may still be deciding
+    // whether the initial prompt is owed again.
+    const lateExitWork = this.deps.workerManager.pendingExitWork(workerId);
+    if (lateExitWork) await lateExitWork;
+
+    // Resolve the startup intent once, after the last await before the kill, from the
+    // existingWorker/session state. The resolved value is threaded to every downstream
+    // consumer of this restart flow; nothing re-derives it.
+    const startupIntent = resolveStartupIntent(startupPreference, {
+      deliverInitialPromptOnActivation: existingWorker.deliverInitialPromptOnActivation,
+      initialPrompt: session.initialPrompt,
+      initialPromptDelivered: session.initialPromptDelivered,
+    });
+
+    // A deletion that began during the awaits above owns the worker now.
+    if (this.deps.workerManager.isWorkerDeleted(session, workerId)) return null;
+
+    // Kill existing worker. Nothing may be awaited between the check, the hook and the kill.
     beforeKill?.(session, existingWorker);
     await this.deps.workerManager.killWorker(existingWorker, sessionId);
 
@@ -872,7 +860,8 @@ export class WorkerLifecycleManager {
     // in-memory worker agree from the first live chunk (activation is
     // revived:false, so it does not reload the epoch).
     newWorker.epoch = newEpoch;
-    await this.deps.workerManager.activateAgentWorkerPty(newWorker, {
+    // A new object's activation gives way only to the deletion of its worker.
+    const activation = await nullIfSuperseded(this.deps.workerManager.activateAgentWorkerPty(newWorker, {
       session,
       sessionId,
       locationPath,
@@ -897,14 +886,20 @@ export class WorkerLifecycleManager {
       // file-absolute offset is 0 — equivalent to fresh creation.
       revived: false,
       createdByUserId: session.createdBy,
-    });
+    }));
+    if (!activation) {
+      // A new object's activation gives way only to a deletion.
+      await this.deleteRestartOutput(session, workerId, resolver);
+      return null;
+    }
 
-    // Re-check session still exists after async gap
-    // Session may have been deleted during async operations above
+    // Re-check session and worker still exist after async gap
+    // Either may have been deleted during async operations above
     const currentSession = this.deps.getSession(sessionId);
-    if (!currentSession) {
-      logger.warn({ sessionId, workerId }, 'Session deleted during worker restart, killing new worker');
+    if (!currentSession || this.deps.workerManager.isWorkerDeleted(currentSession, workerId)) {
+      logger.warn({ sessionId, workerId }, 'Session or worker deleted during worker restart, killing new worker');
       await this.deps.workerManager.killWorker(newWorker, sessionId);
+      if (currentSession) await this.deleteRestartOutput(currentSession, workerId, resolver);
       return null;
     }
 
@@ -916,6 +911,7 @@ export class WorkerLifecycleManager {
       newWorker.reasoningEffort = replacedWorker.reasoningEffort;
     }
 
+    // No wait from the spawn to here: a pause or a deletion begun in between would miss this terminal. Adding one needs a re-check.
     currentSession.workers.set(workerId, newWorker);
     await this.deps.persistSession(currentSession);
 
@@ -950,9 +946,10 @@ export class WorkerLifecycleManager {
     embeddedAgentId: string,
     branch?: string,
   ): Promise<Worker | null> {
-    return this.runExclusiveRestart(sessionId, workerId, () =>
-      this.restartAsEmbeddedAgent(sessionId, workerId, embeddedAgentId, branch),
-    );
+    return this.runExclusiveRestart(sessionId, workerId, async () => {
+      if (this.isDeletedWorker(sessionId, workerId)) return null;
+      return this.restartAsEmbeddedAgent(sessionId, workerId, embeddedAgentId, branch);
+    });
   }
 
   /**
@@ -1155,10 +1152,10 @@ export class WorkerLifecycleManager {
     // the deleted-session branch: the new embedded worker was never
     // activated (no subprocess spawned, no MCP token minted).
     const currentSession = this.deps.getSession(sessionId);
-    if (!currentSession) {
+    if (!currentSession || this.deps.workerManager.isWorkerDeleted(currentSession, workerId)) {
       logger.warn(
         { sessionId, workerId },
-        'Session deleted during worker restart, discarding new embedded-agent worker'
+        'Session or worker deleted during worker restart, discarding new embedded-agent worker'
       );
       return null;
     }
@@ -1184,7 +1181,8 @@ export class WorkerLifecycleManager {
     // this throws, it propagates to the caller: the worker stays persisted
     // as a dormant embedded-agent worker (already flipped above), never
     // reverted to PTY.
-    await this.deps.activateEmbeddedAgentWorker(sessionId, workerId);
+    // Deleted while it started: the worker is not found.
+    if ((await nullIfSuperseded(this.deps.activateEmbeddedAgentWorker(sessionId, workerId))) === null) return null;
 
     return this.deps.workerManager.toPublicWorker(newWorker);
   }
@@ -1297,75 +1295,81 @@ export class WorkerLifecycleManager {
     // prerequisite must be resolved before the destructive deactivate below.
     const resolver = this.deps.getPathResolver(session);
 
-    // Gracefully deactivate the existing embedded-agent worker (shutdown ->
-    // SIGTERM -> SIGKILL, token revocation) -- NOT killWorker, which is a
-    // PTY-only operation.
-    await this.deps.deactivateEmbeddedAgentWorker(sessionId, workerId);
+    const replaced = await this.deps.whileReplacingEmbeddedAgentWorker(existingWorker, async () => {
+      // Gracefully deactivate the existing embedded-agent worker (shutdown ->
+      // SIGTERM -> SIGKILL, token revocation) -- NOT killWorker, which is a
+      // PTY-only operation.
+      await this.deps.deactivateEmbeddedAgentWorker(sessionId, workerId);
 
-    // Delete the output file (content AND manifest) rather than merely
-    // resetting it -- see restartAgentWorkerAsEmbedded's doc comment step 5
-    // for why a plain reset is not enough (shared on-disk path, manifest
-    // existence gates the reader's "has this worker ever activated" branch).
-    // NON-FATAL: the embedded worker is already torn down, so aborting here
-    // would strand the worker mid-conversion with nothing to recover to.
-    try {
-      await this.deps.workerOutputFileManager.deleteWorkerOutput(sessionId, workerId, resolver);
-    } catch (err) {
-      logger.warn(
-        { sessionId, workerId, err },
-        'Failed to delete embedded-agent worker output before PTY conversion; continuing',
+      // Delete the output file (content AND manifest) rather than merely
+      // resetting it -- see restartAgentWorkerAsEmbedded's doc comment step 5
+      // for why a plain reset is not enough (shared on-disk path, manifest
+      // existence gates the reader's "has this worker ever activated" branch).
+      // NON-FATAL: the embedded worker is already torn down, so aborting here
+      // would strand the worker mid-conversion with nothing to recover to.
+      try {
+        await this.deps.workerOutputFileManager.deleteWorkerOutput(sessionId, workerId, resolver);
+      } catch (err) {
+        logger.warn(
+          { sessionId, workerId, err },
+          'Failed to delete embedded-agent worker output before PTY conversion; continuing',
+        );
+      }
+
+      // Clear any per-worker notification state left over from the embedded
+      // side of this identity, before the PTY replacement is created. See
+      // restartAgentWorkerAsEmbedded's identical call for the full rationale.
+      this.deps.notificationManager?.cleanupWorker(sessionId, workerId);
+
+      // Create the new PTY agent worker with the same id, preserving original
+      // createdAt for tab order.
+      const newWorker = this.deps.workerManager.initializeAgentWorker({
+        id: workerId,
+        name: workerName,
+        createdAt: workerCreatedAt,
+        agentId,
+        // Eligibility carries over unchanged across conversion -- it is a
+        // property of "is this the session's initial worker", which
+        // conversion does not change. NOT recomputed.
+        deliverInitialPromptOnActivation: existingWorker.deliverInitialPromptOnActivation,
+        // No model/reasoningEffort carry-over: this is always a conversion to
+        // a different kind of definition (agent-surface.md Ruling 3
+        // precedent, same as restartAgentWorkerAsEmbedded).
+      });
+
+      // Mint the output file's epoch + manifest BEFORE the PTY's first byte --
+      // mirrors createWorker's agent branch. Unlike the embedded-target
+      // sibling (whose activate() mints its own epoch/manifest lazily on
+      // first activation), activateAgentWorkerPty does not initialize the
+      // output file itself.
+      newWorker.epoch = await this.deps.workerOutputFileManager.initializeWorkerOutput(
+        sessionId,
+        workerId,
+        resolver,
+        newWorker.epoch,
       );
-    }
 
-    // Clear any per-worker notification state left over from the embedded
-    // side of this identity, before the PTY replacement is created. See
-    // restartAgentWorkerAsEmbedded's identical call for the full rationale.
-    this.deps.notificationManager?.cleanupWorker(sessionId, workerId);
+      // Re-check session still exists after the async gap above. Nothing to
+      // kill here on the deleted-session branch: the new PTY worker was never
+      // activated (no pty spawned yet) -- mirrors restartAgentWorkerAsEmbedded's
+      // identical branch, NOT restartAgentWorker's kill-the-new-worker branch
+      // (which activates the PTY before this check; this method activates
+      // last, see step 13).
+      const currentSession = this.deps.getSession(sessionId);
+      if (!currentSession || this.deps.workerManager.isWorkerDeleted(currentSession, workerId)) {
+        logger.warn(
+          { sessionId, workerId },
+          'Session or worker deleted during worker restart, discarding new agent worker'
+        );
+        if (currentSession) await this.deleteRestartOutput(currentSession, workerId, resolver);
+        return null;
+      }
 
-    // Create the new PTY agent worker with the same id, preserving original
-    // createdAt for tab order.
-    const newWorker = this.deps.workerManager.initializeAgentWorker({
-      id: workerId,
-      name: workerName,
-      createdAt: workerCreatedAt,
-      agentId,
-      // Eligibility carries over unchanged across conversion -- it is a
-      // property of "is this the session's initial worker", which
-      // conversion does not change. NOT recomputed.
-      deliverInitialPromptOnActivation: existingWorker.deliverInitialPromptOnActivation,
-      // No model/reasoningEffort carry-over: this is always a conversion to
-      // a different kind of definition (agent-surface.md Ruling 3
-      // precedent, same as restartAgentWorkerAsEmbedded).
+      currentSession.workers.set(workerId, newWorker);
+      return { currentSession, newWorker };
     });
-
-    // Mint the output file's epoch + manifest BEFORE the PTY's first byte --
-    // mirrors createWorker's agent branch. Unlike the embedded-target
-    // sibling (whose activate() mints its own epoch/manifest lazily on
-    // first activation), activateAgentWorkerPty does not initialize the
-    // output file itself.
-    newWorker.epoch = await this.deps.workerOutputFileManager.initializeWorkerOutput(
-      sessionId,
-      workerId,
-      resolver,
-      newWorker.epoch,
-    );
-
-    // Re-check session still exists after the async gap above. Nothing to
-    // kill here on the deleted-session branch: the new PTY worker was never
-    // activated (no pty spawned yet) -- mirrors restartAgentWorkerAsEmbedded's
-    // identical branch, NOT restartAgentWorker's kill-the-new-worker branch
-    // (which activates the PTY before this check; this method activates
-    // last, see step 13).
-    const currentSession = this.deps.getSession(sessionId);
-    if (!currentSession) {
-      logger.warn(
-        { sessionId, workerId },
-        'Session deleted during worker restart, discarding new agent worker'
-      );
-      return null;
-    }
-
-    currentSession.workers.set(workerId, newWorker);
+    if (!replaced) return null;
+    const { currentSession, newWorker } = replaced;
     // The worker has no next embedded activation any more.
     this.deps.discardHeldEmbeddedNotifications(workerId);
     await this.deps.persistSession(currentSession);
@@ -1409,7 +1413,7 @@ export class WorkerLifecycleManager {
     // caller as-is: the worker stays persisted as type 'agent' with no PTY
     // started -- this method does NOT attempt to resurrect the deactivated
     // embedded worker.
-    await this.deps.workerManager.activateAgentWorkerPty(newWorker, {
+    const activation = await nullIfSuperseded(this.deps.workerManager.activateAgentWorkerPty(newWorker, {
       session: currentSession,
       sessionId,
       locationPath: currentSession.locationPath,
@@ -1431,7 +1435,13 @@ export class WorkerLifecycleManager {
       // file-absolute offset is 0 -- equivalent to fresh creation.
       revived: false,
       createdByUserId: currentSession.createdBy,
-    });
+    }));
+    if (!activation) {
+      await this.deleteRestartOutput(currentSession, workerId, resolver);
+      return null;
+    }
+    // The activation may have set the new conversation id and ended the prompt obligation.
+    await this.deps.persistSession(currentSession);
 
     return this.deps.workerManager.toPublicWorker(newWorker);
   }
@@ -1486,7 +1496,7 @@ export class WorkerLifecycleManager {
     );
 
     await this.deps.deactivateEmbeddedAgentWorker(sessionId, workerId);
-    await this.deps.activateEmbeddedAgentWorker(sessionId, workerId);
+    if ((await nullIfSuperseded(this.deps.activateEmbeddedAgentWorker(sessionId, workerId))) === null) return null;
 
     // Re-fetch defensively: deactivate/activate are async and could in
     // principle span a session deletion. Both no-op gracefully on a missing
@@ -1624,66 +1634,71 @@ export class WorkerLifecycleManager {
     // Resolve the path resolver before tearing down anything.
     const resolver = this.deps.getPathResolver(session);
 
-    // Gracefully deactivate the existing embedded-agent worker (shutdown ->
-    // SIGTERM -> SIGKILL, token revocation) -- NOT killWorker.
-    await this.deps.deactivateEmbeddedAgentWorker(sessionId, workerId);
+    const replaced = await this.deps.whileReplacingEmbeddedAgentWorker(existingWorker, async () => {
+      // Gracefully deactivate the existing embedded-agent worker (shutdown ->
+      // SIGTERM -> SIGKILL, token revocation) -- NOT killWorker.
+      await this.deps.deactivateEmbeddedAgentWorker(sessionId, workerId);
 
-    // Delete the output file (content AND manifest): the OLD definition's
-    // NDJSON log must not leak into the new definition's "first-ever
-    // activation" check (R3) -- an openai-api reconstruction would seed the
-    // new definition with the old definition's conversation and tool schema,
-    // and a claude-sdk one has no session to resume across a definition
-    // switch anyway. NON-FATAL: the worker is already torn down, so a
-    // failure here must not abort the conversion.
-    try {
-      await this.deps.workerOutputFileManager.deleteWorkerOutput(sessionId, workerId, resolver);
-    } catch (err) {
-      logger.warn(
-        { sessionId, workerId, err },
-        'Failed to delete embedded-agent worker output before definition-switch conversion; continuing',
-      );
-    }
+      // Delete the output file (content AND manifest): the OLD definition's
+      // NDJSON log must not leak into the new definition's "first-ever
+      // activation" check (R3) -- an openai-api reconstruction would seed the
+      // new definition with the old definition's conversation and tool schema,
+      // and a claude-sdk one has no session to resume across a definition
+      // switch anyway. NON-FATAL: the worker is already torn down, so a
+      // failure here must not abort the conversion.
+      try {
+        await this.deps.workerOutputFileManager.deleteWorkerOutput(sessionId, workerId, resolver);
+      } catch (err) {
+        logger.warn(
+          { sessionId, workerId, err },
+          'Failed to delete embedded-agent worker output before definition-switch conversion; continuing',
+        );
+      }
 
-    // Clear any per-worker notification state left over from the old
-    // definition's side of this identity, before the replacement is created.
-    this.deps.notificationManager?.cleanupWorker(sessionId, workerId);
+      // Clear any per-worker notification state left over from the old
+      // definition's side of this identity, before the replacement is created.
+      this.deps.notificationManager?.cleanupWorker(sessionId, workerId);
 
-    // Create the new embedded-agent worker with the same id, preserving
-    // original createdAt for tab order.
-    const newWorker = this.deps.workerManager.initializeEmbeddedAgentWorker({
-      id: workerId,
-      name: workerName,
-      createdAt: workerCreatedAt,
-      embeddedAgentId,
-      // Eligibility carries over unchanged across conversion -- it is a
-      // property of "is this the session's initial worker", which
-      // conversion does not change. NOT recomputed.
-      deliverInitialPromptOnActivation,
-      // No model/reasoningEffort/contextWindowTokens carry-over: always a
-      // conversion to a different definition (agent-surface.md Ruling 3).
+      // Create the new embedded-agent worker with the same id, preserving
+      // original createdAt for tab order.
+      const newWorker = this.deps.workerManager.initializeEmbeddedAgentWorker({
+        id: workerId,
+        name: workerName,
+        createdAt: workerCreatedAt,
+        embeddedAgentId,
+        // Eligibility carries over unchanged across conversion -- it is a
+        // property of "is this the session's initial worker", which
+        // conversion does not change. NOT recomputed.
+        deliverInitialPromptOnActivation,
+        // No model/reasoningEffort/contextWindowTokens carry-over: always a
+        // conversion to a different definition (agent-surface.md Ruling 3).
+      });
+      // initializeEmbeddedAgentWorker hardcodes autoCompaction: true for every
+      // new worker; R3 requires it be PRESERVED across a definition switch
+      // (the worker's own toggle, not a definition property) -- overwrite the
+      // default with the value captured before teardown.
+      newWorker.autoCompaction = autoCompaction;
+      // sdkSessionId stays null (already initializeEmbeddedAgentWorker's
+      // default) -- there is no session to resume across a definition switch,
+      // so no explicit reset is needed here.
+
+      // Re-check session still exists after the async gap above. Nothing to
+      // kill here on the deleted-session branch: the new embedded worker was
+      // never activated (no subprocess spawned, no MCP token minted).
+      const currentSession = this.deps.getSession(sessionId);
+      if (!currentSession || this.deps.workerManager.isWorkerDeleted(currentSession, workerId)) {
+        logger.warn(
+          { sessionId, workerId },
+          'Session or worker deleted during worker restart, discarding new embedded-agent worker'
+        );
+        return null;
+      }
+
+      currentSession.workers.set(workerId, newWorker);
+      return { currentSession, newWorker };
     });
-    // initializeEmbeddedAgentWorker hardcodes autoCompaction: true for every
-    // new worker; R3 requires it be PRESERVED across a definition switch
-    // (the worker's own toggle, not a definition property) -- overwrite the
-    // default with the value captured before teardown.
-    newWorker.autoCompaction = autoCompaction;
-    // sdkSessionId stays null (already initializeEmbeddedAgentWorker's
-    // default) -- there is no session to resume across a definition switch,
-    // so no explicit reset is needed here.
-
-    // Re-check session still exists after the async gap above. Nothing to
-    // kill here on the deleted-session branch: the new embedded worker was
-    // never activated (no subprocess spawned, no MCP token minted).
-    const currentSession = this.deps.getSession(sessionId);
-    if (!currentSession) {
-      logger.warn(
-        { sessionId, workerId },
-        'Session deleted during worker restart, discarding new embedded-agent worker'
-      );
-      return null;
-    }
-
-    currentSession.workers.set(workerId, newWorker);
+    if (!replaced) return null;
+    const { currentSession, newWorker } = replaced;
     await this.deps.persistSession(currentSession);
 
     // Unlike a same-definition restart, the definition changed -- a
@@ -1705,7 +1720,8 @@ export class WorkerLifecycleManager {
     // this throws, it propagates to the caller: the worker stays persisted
     // as a dormant embedded-agent worker under the NEW definition (already
     // flipped above), never reverted to the old one.
-    await this.deps.activateEmbeddedAgentWorker(sessionId, workerId);
+    // Deleted while it started: the worker is not found.
+    if ((await nullIfSuperseded(this.deps.activateEmbeddedAgentWorker(sessionId, workerId))) === null) return null;
 
     return this.deps.workerManager.toPublicWorker(newWorker);
   }
@@ -1773,7 +1789,7 @@ export class WorkerLifecycleManager {
     }
 
     const existingWorker = session.workers.get(workerId);
-    if (!existingWorker) {
+    if (!existingWorker || this.deps.workerManager.isWorkerDeleted(session, workerId)) {
       return {
         success: false,
         errorCode: 'WORKER_NOT_FOUND',
@@ -1791,10 +1807,8 @@ export class WorkerLifecycleManager {
     }
 
     // If PTY is already active, return as-is (normal browser reload case)
-    // Read before the activation below, which replaces the fresh-start sentinel with a real id.
-    const freshConversation = existingWorker.type === 'agent' && isFreshStartSdkSessionId(existingWorker.sdkSessionId);
     if (existingWorker.pty) {
-      return { success: true, worker: existingWorker, wasRestored: false };
+      return { success: true, worker: existingWorker, wasRestored: false, initialPromptAttached: false };
     }
 
     // SECURITY: Verify session's locationPath still exists before activating PTY
@@ -1808,16 +1822,10 @@ export class WorkerLifecycleManager {
       };
     }
 
-    // A restart may begin, and even finish, during any await from here to the spawn.
-    // A replaced session object is the spawn refusal's business, not this one's.
-    const isSuperseded = () => {
-      if (this.restartsInFlight.has(restartKey(sessionId, workerId))) return true;
-      const current = this.deps.getSession(sessionId);
-      return current === session && current.workers.get(workerId) !== existingWorker;
-    };
-
     // Activate PTY for the worker
     const resolver = this.deps.getPathResolver(session);
+    let freshConversation = false;
+    let initialPromptAttached = false;
     try {
       const repositoryEnvVars = await this.deps.getRepositoryEnvVars(sessionId);
       const repositoryId = session.type === 'worktree' ? session.repositoryId : undefined;
@@ -1826,13 +1834,13 @@ export class WorkerLifecycleManager {
       if (existingWorker.type === 'agent') {
         const effectiveAgentId = this.resolveEffectiveAgentId(existingWorker.agentId, { sessionId, workerId });
         // Reviving an already-existing worker (not a fresh start): the
-        // conversation always continues, same as getAvailableWorker / resume.
+        // conversation always continues, same as resume.
         const startupIntent = resolveStartupIntent('continue', {
           deliverInitialPromptOnActivation: existingWorker.deliverInitialPromptOnActivation,
           initialPrompt: session.initialPrompt,
           initialPromptDelivered: session.initialPromptDelivered,
         });
-        await this.deps.workerManager.activateAgentWorkerPty(existingWorker, {
+        const activation = await this.deps.workerManager.activateAgentWorkerPty(existingWorker, {
           session,
           sessionId,
           locationPath: session.locationPath,
@@ -1851,10 +1859,15 @@ export class WorkerLifecycleManager {
           },
           revived: true,
           createdByUserId: session.createdBy,
-          isSuperseded,
         });
+        // Whoever started the terminal marks, saves and announces it.
+        if (!activation.spawned) {
+          return { success: true, worker: existingWorker, wasRestored: false, initialPromptAttached: false };
+        }
+        freshConversation = activation.startedNewConversation;
+        initialPromptAttached = activation.initialPromptAttached;
       } else {
-        await this.deps.workerManager.activateTerminalWorkerPty(existingWorker, {
+        const { spawned } = await this.deps.workerManager.activateTerminalWorkerPty(existingWorker, {
           session,
           sessionId,
           locationPath: session.locationPath,
@@ -1862,21 +1875,29 @@ export class WorkerLifecycleManager {
           username,
           resolver,
           revived: true,
-          isSuperseded,
         });
+        if (!spawned) {
+          return { success: true, worker: existingWorker, wasRestored: false, initialPromptAttached: false };
+        }
       }
     } catch (err) {
-      // A restart took the worker over: not a failure, restoreWorker starts over.
+      // A restart or deletion took the worker over: not a failure, restoreWorker starts over.
       if (err instanceof ActivationSupersededError) throw err;
-      // The session is ending: surface the typed error so the caller can answer the socket accordingly.
-      if (err instanceof SessionDeletingError || err instanceof SessionPausingError) {
+      // The session or the server is ending: surface the typed error so the caller can answer the socket accordingly.
+      if (
+        err instanceof SessionDeletingError ||
+        err instanceof SessionPausingError ||
+        err instanceof ServerStoppingError
+      ) {
         throw err;
       }
       logger.error({ sessionId, workerId, err }, 'Failed to activate PTY for worker');
       return {
         success: false,
         errorCode: 'ACTIVATION_FAILED',
-        message: 'Failed to start process. Check permissions and system resources.',
+        message: err instanceof TemplateExpansionError
+          ? err.message
+          : 'Failed to start process. Check permissions and system resources.',
       };
     }
 
@@ -1891,7 +1912,7 @@ export class WorkerLifecycleManager {
     // Broadcast session-updated so clients learn the activationState changed (e.g., hibernated -> running)
     this.deps.getSessionLifecycleCallbacks()?.onSessionUpdated?.(this.deps.toPublicSession(session));
 
-    return { success: true, worker: existingWorker, wasRestored: true };
+    return { success: true, worker: existingWorker, wasRestored: true, initialPromptAttached };
   }
 
   // ========== Worker I/O Delegation ==========

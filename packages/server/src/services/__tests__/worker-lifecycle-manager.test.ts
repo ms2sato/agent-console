@@ -5,6 +5,7 @@
  * by using a real WorkerManager with mock PTY provider and
  * mocking the session-related dependencies (getSession, persistSession, etc.).
  */
+import { TemplateExpansionError } from '../../lib/template.js';
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn, type Mock } from 'bun:test';
 import type { CreateWorkerParams, EmbeddedAgentDefinition, NotificationContext, Session, Worker } from '@agent-console/shared';
 import { ValidationError, SessionDeletingError, SessionPausingError } from '../../lib/errors.js';
@@ -134,6 +135,7 @@ describe('WorkerLifecycleManager', () => {
       agentManager,
       embeddedAgentManager: embeddedAgentManagerStub,
       deactivateEmbeddedAgentWorker: mockDeactivateEmbeddedAgentWorker,
+      whileReplacingEmbeddedAgentWorker: (_worker, run) => run(),
       discardHeldEmbeddedNotifications: () => {},
       activateEmbeddedAgentWorker: mockActivateEmbeddedAgentWorker,
       getWebSocketCallbacks: () => null,
@@ -260,7 +262,7 @@ describe('WorkerLifecycleManager', () => {
       // the initialized worker object, not the real prompt-file write --
       // a non-empty initialPrompt would otherwise trigger a real elevated
       // `cat >` subprocess spawn via the unmocked `runAsUser`.
-      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       try {
         const request: CreateWorkerParams = {
           type: 'agent',
@@ -2245,7 +2247,7 @@ describe('WorkerLifecycleManager', () => {
       const { session, workerId } = await setupEligibleWorker({ initialPrompt: 'Do the important thing' });
       expect(session.initialPromptDelivered).toBeUndefined();
 
-      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       try {
         await lifecycleManager.restartAgentWorker(session.id, workerId, 'fresh');
 
@@ -2261,7 +2263,7 @@ describe('WorkerLifecycleManager', () => {
       const { session, workerId } = await setupEligibleWorker({ initialPrompt: 'Do the important thing' });
       session.initialPromptDelivered = true;
 
-      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       try {
         await lifecycleManager.restartAgentWorker(session.id, workerId, 'fresh');
 
@@ -2275,7 +2277,7 @@ describe('WorkerLifecycleManager', () => {
     it("does not redeliver when preference is 'continue', and does not consume eligibility for a later restart", async () => {
       const { session, workerId } = await setupEligibleWorker({ initialPrompt: 'Do the important thing' });
 
-      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       try {
         await lifecycleManager.restartAgentWorker(session.id, workerId, 'continue');
 
@@ -2305,7 +2307,7 @@ describe('WorkerLifecycleManager', () => {
     ])('does not redeliver when session.initialPrompt is %s, even though eligible and undelivered', async (_label, initialPromptValue) => {
       const { session, workerId } = await setupEligibleWorker({ initialPrompt: initialPromptValue });
 
-      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       try {
         await lifecycleManager.restartAgentWorker(session.id, workerId, 'fresh');
 
@@ -2316,16 +2318,24 @@ describe('WorkerLifecycleManager', () => {
       }
     });
 
-    it("carries the original worker's deliverInitialPromptOnActivation across restart unchanged (eligible case)", async () => {
+    it("carries the original worker's deliverInitialPromptOnActivation across a continuing restart (eligible case)", async () => {
       const { session, workerId } = await setupEligibleWorker({ initialPrompt: 'Do the important thing' });
-      // Already delivered, so this restart's redelivery gate is false --
-      // but eligibility itself must still carry over unrecomputed.
+      session.initialPromptDelivered = true;
+
+      await lifecycleManager.restartAgentWorker(session.id, workerId, 'continue');
+
+      const newInternal = session.workers.get(workerId) as InternalAgentWorker;
+      expect(newInternal.deliverInitialPromptOnActivation).toBe(true);
+    });
+
+    it('clears deliverInitialPromptOnActivation when a restart starts a new conversation without the prompt', async () => {
+      const { session, workerId } = await setupEligibleWorker({ initialPrompt: 'Do the important thing' });
       session.initialPromptDelivered = true;
 
       await lifecycleManager.restartAgentWorker(session.id, workerId, 'fresh');
 
       const newInternal = session.workers.get(workerId) as InternalAgentWorker;
-      expect(newInternal.deliverInitialPromptOnActivation).toBe(true);
+      expect(newInternal.deliverInitialPromptOnActivation).toBe(false);
     });
 
     it('carries deliverInitialPromptOnActivation: false across restart when the original worker was never eligible', async () => {
@@ -2465,7 +2475,7 @@ describe('WorkerLifecycleManager', () => {
       const session = createTestSession();
       sessions.set(session.id, session);
 
-      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       let worker: Awaited<ReturnType<typeof lifecycleManager.createWorker>>;
       try {
         worker = await lifecycleManager.createWorker(
@@ -3055,6 +3065,21 @@ describe('WorkerLifecycleManager', () => {
       expect(persistedWorker.agentId).toBe(CLAUDE_CODE_AGENT_ID);
     });
 
+    it('saves the session again after the activation, so the new conversation id is stored', async () => {
+      const { session, workerId } = await createEmbeddedFixture();
+      const savedIds: Array<string | null | undefined> = [];
+      mockPersistSession.mockImplementation(async (saved) => {
+        const worker = saved.workers.get(workerId);
+        savedIds.push(worker?.type === 'agent' ? worker.sdkSessionId : undefined);
+      });
+
+      await lifecycleManager.restartAgentWorker(session.id, workerId, 'fresh', CLAUDE_CODE_AGENT_ID);
+
+      const minted = (session.workers.get(workerId) as InternalAgentWorker).sdkSessionId;
+      expect(minted).not.toBeNull();
+      expect(savedIds.at(-1)).toBe(minted);
+    });
+
     it("rejects a 'continue' startupPreference against an embedded existing worker with ValidationError, leaving it completely untouched", async () => {
       const { session, workerId } = await createEmbeddedFixture();
 
@@ -3137,6 +3162,7 @@ describe('WorkerLifecycleManager', () => {
       });
       const activateSpy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {
         order.push('activate');
+        return { spawned: true, startedNewConversation: false, initialPromptAttached: false };
       });
 
       const manager = new WorkerLifecycleManager(createDeps({ workerOutputFileManager: wofm }));
@@ -3162,6 +3188,7 @@ describe('WorkerLifecycleManager', () => {
       });
       const activateSpy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {
         order.push('activate');
+        return { spawned: true, startedNewConversation: false, initialPromptAttached: false };
       });
 
       try {
@@ -3352,7 +3379,7 @@ describe('WorkerLifecycleManager', () => {
       const internal = session.workers.get(workerId) as InternalEmbeddedAgentWorker;
       internal.deliverInitialPromptOnActivation = true;
 
-      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       try {
         await lifecycleManager.restartAgentWorker(session.id, workerId, 'fresh', CLAUDE_CODE_AGENT_ID);
 
@@ -3369,7 +3396,7 @@ describe('WorkerLifecycleManager', () => {
       const internal = session.workers.get(workerId) as InternalEmbeddedAgentWorker;
       internal.deliverInitialPromptOnActivation = true;
 
-      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       try {
         await lifecycleManager.restartAgentWorker(session.id, workerId, 'fresh', CLAUDE_CODE_AGENT_ID);
 
@@ -3383,7 +3410,7 @@ describe('WorkerLifecycleManager', () => {
     it('hands the registry session object to the PTY activation context (spawn-time termination recheck needs the captured session)', async () => {
       const { session, workerId } = await createEmbeddedFixture();
 
-      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       try {
         await lifecycleManager.restartAgentWorker(session.id, workerId, 'fresh', CLAUDE_CODE_AGENT_ID);
 
@@ -3885,6 +3912,9 @@ describe('WorkerLifecycleManager', () => {
         activityState: 'unknown',
         activityDetector: null,
         postInjectionOutputBytes: 0,
+        typedInitialPrompt: false,
+        initialPromptAttached: false,
+        activatedAt: null,
         commandInjected: false,
         commandInjectedAt: null,
         lastOutputAt: null,
@@ -4005,6 +4035,9 @@ describe('WorkerLifecycleManager', () => {
         activityState: 'unknown',
         activityDetector: null,
         postInjectionOutputBytes: 0,
+        typedInitialPrompt: false,
+        initialPromptAttached: false,
+        activatedAt: null,
         commandInjected: false,
         commandInjectedAt: null,
         lastOutputAt: null,
@@ -4055,6 +4088,9 @@ describe('WorkerLifecycleManager', () => {
         activityState: 'unknown',
         activityDetector: null,
         postInjectionOutputBytes: 0,
+        typedInitialPrompt: false,
+        initialPromptAttached: false,
+        activatedAt: null,
         commandInjected: false,
         commandInjectedAt: null,
         lastOutputAt: null,
@@ -4094,6 +4130,9 @@ describe('WorkerLifecycleManager', () => {
           activityState: 'unknown',
           activityDetector: null,
           postInjectionOutputBytes: 0,
+          typedInitialPrompt: false,
+          initialPromptAttached: false,
+          activatedAt: null,
           commandInjected: false,
           commandInjectedAt: null,
           lastOutputAt: null,
@@ -4140,6 +4179,7 @@ describe('WorkerLifecycleManager', () => {
             workerManager: {
               activateAgentWorkerPty: activateAgent,
               activateTerminalWorkerPty: activateTerminal,
+              isWorkerDeleted: () => false,
             } as unknown as WorkerManager,
           }));
           const session = createTestSession();
@@ -4151,11 +4191,43 @@ describe('WorkerLifecycleManager', () => {
         });
       }
 
+      for (const [label, error, message] of [
+        [
+          'the refusal of the agent command with its own message',
+          new TemplateExpansionError('The value of extra contains a control character and cannot be used in the agent command.'),
+          'The value of extra contains a control character and cannot be used in the agent command.',
+        ],
+        [
+          'any other error with the fixed text',
+          new Error('spawn failed at /secret/path'),
+          'Failed to start process. Check permissions and system resources.',
+        ],
+      ] as const) {
+        it(`answers ${label}`, async () => {
+          const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => { throw error; });
+          try {
+            const session = createTestSession();
+            sessions.set(session.id, session);
+            const worker = buildAgentWorker('w-message');
+            session.workers.set(worker.id, worker);
+
+            expect(await lifecycleManager.restoreWorker(session.id, worker.id)).toEqual({
+              success: false,
+              errorCode: 'ACTIVATION_FAILED',
+              message,
+            });
+          } finally {
+            spy.mockRestore();
+          }
+        });
+      }
+
       it('still returns ACTIVATION_FAILED for a generic activation error (positive control)', async () => {
         const manager = new WorkerLifecycleManager(createDeps({
           workerManager: {
             activateAgentWorkerPty: mock(async () => { throw new Error('boom'); }),
             activateTerminalWorkerPty: mock(async () => { throw new Error('boom'); }),
+            isWorkerDeleted: () => false,
           } as unknown as WorkerManager,
         }));
         const session = createTestSession();
@@ -4186,6 +4258,9 @@ describe('WorkerLifecycleManager', () => {
         activityState: 'unknown',
         activityDetector: null,
         postInjectionOutputBytes: 0,
+        typedInitialPrompt: false,
+        initialPromptAttached: false,
+        activatedAt: null,
         commandInjected: false,
         commandInjectedAt: null,
         lastOutputAt: null,
@@ -4225,6 +4300,9 @@ describe('WorkerLifecycleManager', () => {
         activityState: 'unknown',
         activityDetector: null,
         postInjectionOutputBytes: 0,
+        typedInitialPrompt: false,
+        initialPromptAttached: false,
+        activatedAt: null,
         commandInjected: false,
         commandInjectedAt: null,
         lastOutputAt: null,
@@ -4266,6 +4344,9 @@ describe('WorkerLifecycleManager', () => {
         activityState: 'unknown',
         activityDetector: null,
         postInjectionOutputBytes: 0,
+        typedInitialPrompt: false,
+        initialPromptAttached: false,
+        activatedAt: null,
         commandInjected: false,
         commandInjectedAt: null,
         lastOutputAt: null,
@@ -4309,6 +4390,9 @@ describe('WorkerLifecycleManager', () => {
         activityState: 'unknown',
         activityDetector: null,
         postInjectionOutputBytes: 0,
+        typedInitialPrompt: false,
+        initialPromptAttached: false,
+        activatedAt: null,
         commandInjected: false,
         commandInjectedAt: null,
         lastOutputAt: null,
@@ -4364,6 +4448,9 @@ describe('WorkerLifecycleManager', () => {
         activityState: 'unknown',
         activityDetector: null,
         postInjectionOutputBytes: 0,
+        typedInitialPrompt: false,
+        initialPromptAttached: false,
+        activatedAt: null,
         commandInjected: false,
         commandInjectedAt: null,
         lastOutputAt: null,
@@ -4403,159 +4490,6 @@ describe('WorkerLifecycleManager', () => {
       } finally {
         markerSpy.mockRestore();
       }
-    });
-  });
-
-  // ========== Available Worker ==========
-
-  describe('getAvailableWorker', () => {
-    it('should return worker when PTY is already active', async () => {
-      const session = createTestSession();
-      sessions.set(session.id, session);
-
-      const worker = await lifecycleManager.createWorker(session.id, {
-        type: 'agent',
-        agentId: CLAUDE_CODE_AGENT_ID,
-      });
-
-      const available = await lifecycleManager.getAvailableWorker(session.id, worker!.id);
-
-      expect(available).not.toBeNull();
-      expect(available!.id).toBe(worker!.id);
-    });
-
-    it('should activate PTY and return worker when PTY is inactive', async () => {
-      const session = createTestSession();
-      sessions.set(session.id, session);
-
-      // Manually create a worker without PTY
-      const terminalWorker: InternalTerminalWorker = {
-        id: 'inactive-terminal',
-        type: 'terminal',
-        name: 'Terminal',
-        createdAt: new Date().toISOString(),
-        pty: null,
-        outputBuffer: '',
-        outputOffset: 0,
-        epoch: 1_700_000_000_000,
-        connectionCallbacks: new Map(),
-      };
-      session.workers.set(terminalWorker.id, terminalWorker);
-
-      const available = await lifecycleManager.getAvailableWorker(session.id, terminalWorker.id);
-
-      expect(available).not.toBeNull();
-      expect(available!.id).toBe(terminalWorker.id);
-      // PTY should have been spawned
-      expect(ptyFactory.instances.length).toBe(1);
-    });
-
-    it('should return null when session is not found', async () => {
-      const result = await lifecycleManager.getAvailableWorker('non-existent', 'worker-1');
-
-      expect(result).toBeNull();
-    });
-
-    it('should return null when worker is not found', async () => {
-      const session = createTestSession();
-      sessions.set(session.id, session);
-
-      const result = await lifecycleManager.getAvailableWorker(session.id, 'non-existent');
-
-      expect(result).toBeNull();
-    });
-
-    it('should return null for git-diff workers', async () => {
-      const session = createTestSession();
-      sessions.set(session.id, session);
-
-      const gitDiffWorker: InternalGitDiffWorker = {
-        id: 'git-diff-avail',
-        type: 'git-diff',
-        name: 'Git Diff',
-        createdAt: new Date().toISOString(),
-        baseCommit: 'abc123',
-      };
-      session.workers.set(gitDiffWorker.id, gitDiffWorker);
-
-      const result = await lifecycleManager.getAvailableWorker(session.id, gitDiffWorker.id);
-
-      expect(result).toBeNull();
-    });
-
-    it('should return null when session path does not exist', async () => {
-      const pathExistsReturningFalse = mock<WorkerLifecycleDeps['pathExists']>(() => Promise.resolve(false));
-      const manager = new WorkerLifecycleManager(createDeps({
-        pathExists: pathExistsReturningFalse,
-      }));
-
-      const session = createTestSession();
-      sessions.set(session.id, session);
-
-      const terminalWorker: InternalTerminalWorker = {
-        id: 'no-path-terminal',
-        type: 'terminal',
-        name: 'Terminal',
-        createdAt: new Date().toISOString(),
-        pty: null,
-        outputBuffer: '',
-        outputOffset: 0,
-        epoch: 1_700_000_000_000,
-        connectionCallbacks: new Map(),
-      };
-      session.workers.set(terminalWorker.id, terminalWorker);
-
-      const result = await manager.getAvailableWorker(session.id, terminalWorker.id);
-
-      expect(result).toBeNull();
-    });
-
-    it('should call onSessionUpdated callback after activating PTY', async () => {
-      const session = createTestSession();
-      sessions.set(session.id, session);
-
-      const terminalWorker: InternalTerminalWorker = {
-        id: 'session-update-on-activate',
-        type: 'terminal',
-        name: 'Terminal',
-        createdAt: new Date().toISOString(),
-        pty: null,
-        outputBuffer: '',
-        outputOffset: 0,
-        epoch: 1_700_000_000_000,
-        connectionCallbacks: new Map(),
-      };
-      session.workers.set(terminalWorker.id, terminalWorker);
-
-      await lifecycleManager.getAvailableWorker(session.id, terminalWorker.id);
-
-      expect(mockOnSessionUpdated).toHaveBeenCalledTimes(1);
-      const updatedSession = mockOnSessionUpdated.mock.calls[0][0];
-      expect(updatedSession.id).toBe(session.id);
-      expect(updatedSession.activationState).toBe('running');
-    });
-
-    it('should persist session after activating PTY', async () => {
-      const session = createTestSession();
-      sessions.set(session.id, session);
-
-      const terminalWorker: InternalTerminalWorker = {
-        id: 'persist-on-activate',
-        type: 'terminal',
-        name: 'Terminal',
-        createdAt: new Date().toISOString(),
-        pty: null,
-        outputBuffer: '',
-        outputOffset: 0,
-        epoch: 1_700_000_000_000,
-        connectionCallbacks: new Map(),
-      };
-      session.workers.set(terminalWorker.id, terminalWorker);
-
-      mockPersistSession.mockClear();
-      await lifecycleManager.getAvailableWorker(session.id, terminalWorker.id);
-
-      expect(mockPersistSession).toHaveBeenCalled();
     });
   });
 
@@ -5274,6 +5208,9 @@ describe('WorkerLifecycleManager', () => {
         activityState: 'unknown',
         activityDetector: null,
         postInjectionOutputBytes: 0,
+        typedInitialPrompt: false,
+        initialPromptAttached: false,
+        activatedAt: null,
         commandInjected: false,
         commandInjectedAt: null,
         lastOutputAt: null,
@@ -5293,52 +5230,6 @@ describe('WorkerLifecycleManager', () => {
       const activateSpy = spyOn(workerManager, 'activateAgentWorkerPty');
 
       await lifecycleManager.restoreWorker(session.id, agentWorker.id);
-
-      expect(activateSpy).toHaveBeenCalledTimes(1);
-      const params = activateSpy.mock.calls[0][1];
-      expect(params.context?.templateVars).toEqual(templateVars);
-
-      activateSpy.mockRestore();
-    });
-
-    it('should pass session templateVars in context during getAvailableWorker', async () => {
-      const templateVars = { env: 'staging' };
-      const session = createTestSession({ templateVars });
-      sessions.set(session.id, session);
-
-      // Create a worker without PTY (simulating hibernated state)
-      const agentWorker: InternalAgentWorker = {
-        id: 'avail-worker-tv',
-        type: 'agent',
-        name: 'Agent',
-        createdAt: new Date().toISOString(),
-        agentId: CLAUDE_CODE_AGENT_ID,
-        pty: null,
-        outputBuffer: '',
-        outputOffset: 0,
-        epoch: 1_700_000_000_000,
-        activityState: 'unknown',
-        activityDetector: null,
-        postInjectionOutputBytes: 0,
-        commandInjected: false,
-        commandInjectedAt: null,
-        lastOutputAt: null,
-        lastHumanInputAt: null,
-        answerQuietUntil: null,
-        postInjectionOutputWaiters: new Set(),
-        connectionCallbacks: new Map(),
-        mcpToken: null,
-        promptFile: null,
-        deliverInitialPromptOnActivation: false,
-        model: null,
-        reasoningEffort: null,
-        sdkSessionId: null,
-      };
-      session.workers.set(agentWorker.id, agentWorker);
-
-      const activateSpy = spyOn(workerManager, 'activateAgentWorkerPty');
-
-      await lifecycleManager.getAvailableWorker(session.id, agentWorker.id);
 
       expect(activateSpy).toHaveBeenCalledTimes(1);
       const params = activateSpy.mock.calls[0][1];
@@ -5413,6 +5304,9 @@ describe('WorkerLifecycleManager', () => {
         activityState: 'unknown',
         activityDetector: null,
         postInjectionOutputBytes: 0,
+        typedInitialPrompt: false,
+        initialPromptAttached: false,
+        activatedAt: null,
         commandInjected: false,
         commandInjectedAt: null,
         lastOutputAt: null,
@@ -5458,39 +5352,17 @@ describe('WorkerLifecycleManager', () => {
       session.workers.set(terminalWorker.id, terminalWorker);
 
       seedOutputFile(session.id, terminalWorker.id, PRE_EXISTING_BYTES);
+      // Without the restore-boundary marker the offset is the seed alone.
+      const marker = spyOn(workerManager, 'appendRestoreBoundaryMarker').mockImplementation(async () => {});
 
-      const result = await lifecycleManager.restoreWorker(session.id, terminalWorker.id);
+      try {
+        const result = await lifecycleManager.restoreWorker(session.id, terminalWorker.id);
 
-      expect(result.success).toBe(true);
-      // Seeded from the pre-existing file size, then the restore-boundary
-      // marker (Issue #1344) appends more bytes on top -- no longer an
-      // exact match, but it must never be LESS than the seed.
-      expect(terminalWorker.outputOffset).toBeGreaterThan(PRE_EXISTING_LENGTH);
-    });
-
-    it('getAvailableWorker seeds outputOffset from existing output file size on first activation', async () => {
-      const session = createTestSession();
-      sessions.set(session.id, session);
-
-      const terminalWorker: InternalTerminalWorker = {
-        id: 'available-terminal-offset',
-        type: 'terminal',
-        name: 'Terminal',
-        createdAt: new Date().toISOString(),
-        pty: null,
-        outputBuffer: '',
-        outputOffset: 0,
-        epoch: 1_700_000_000_000,
-        connectionCallbacks: new Map(),
-      };
-      session.workers.set(terminalWorker.id, terminalWorker);
-
-      seedOutputFile(session.id, terminalWorker.id, PRE_EXISTING_BYTES);
-
-      const available = await lifecycleManager.getAvailableWorker(session.id, terminalWorker.id);
-
-      expect(available).not.toBeNull();
-      expect(available!.outputOffset).toBe(PRE_EXISTING_LENGTH);
+        expect(result.success).toBe(true);
+        expect(terminalWorker.outputOffset).toBe(PRE_EXISTING_LENGTH);
+      } finally {
+        marker.mockRestore();
+      }
     });
 
     it('createWorker keeps outputOffset at 0 (fresh worker, no pre-existing file)', async () => {
@@ -5562,6 +5434,9 @@ describe('WorkerLifecycleManager', () => {
         activityState: 'unknown',
         activityDetector: null,
         postInjectionOutputBytes: 0,
+        typedInitialPrompt: false,
+        initialPromptAttached: false,
+        activatedAt: null,
         commandInjected: false,
         commandInjectedAt: null,
         lastOutputAt: null,
@@ -5652,6 +5527,9 @@ describe('WorkerLifecycleManager', () => {
         reasoningEffort: null,
         sdkSessionId: null,
         postInjectionOutputBytes: 0,
+        typedInitialPrompt: false,
+        initialPromptAttached: false,
+        activatedAt: null,
         commandInjected: false,
         commandInjectedAt: null,
         lastOutputAt: null,
@@ -5664,7 +5542,7 @@ describe('WorkerLifecycleManager', () => {
     it('createWorker (agent) passes the registry session to activateAgentWorkerPty', async () => {
       const session = createTestSession();
       sessions.set(session.id, session);
-      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       try {
         await lifecycleManager.createWorker(session.id, { type: 'agent', agentId: CLAUDE_CODE_AGENT_ID });
 
@@ -5678,7 +5556,7 @@ describe('WorkerLifecycleManager', () => {
     it('createWorker (terminal) passes the registry session to activateTerminalWorkerPty', async () => {
       const session = createTestSession();
       sessions.set(session.id, session);
-      const spy = spyOn(workerManager, 'activateTerminalWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateTerminalWorkerPty').mockImplementation(async () => ({ spawned: true }));
       try {
         await lifecycleManager.createWorker(session.id, { type: 'terminal' });
 
@@ -5694,7 +5572,7 @@ describe('WorkerLifecycleManager', () => {
       sessions.set(session.id, session);
       const worker = makeDormantWorker('agent', 'ctx-restore-agent');
       session.workers.set(worker.id, worker);
-      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       try {
         await lifecycleManager.restoreWorker(session.id, worker.id);
 
@@ -5710,41 +5588,9 @@ describe('WorkerLifecycleManager', () => {
       sessions.set(session.id, session);
       const worker = makeDormantWorker('terminal', 'ctx-restore-terminal');
       session.workers.set(worker.id, worker);
-      const spy = spyOn(workerManager, 'activateTerminalWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateTerminalWorkerPty').mockImplementation(async () => ({ spawned: true }));
       try {
         await lifecycleManager.restoreWorker(session.id, worker.id);
-
-        expect(spy).toHaveBeenCalledTimes(1);
-        expect(spy.mock.calls[0][1].session).toBe(sessions.get(session.id)!);
-      } finally {
-        spy.mockRestore();
-      }
-    });
-
-    it('getAvailableWorker (agent) passes the registry session to activateAgentWorkerPty', async () => {
-      const session = createTestSession();
-      sessions.set(session.id, session);
-      const worker = makeDormantWorker('agent', 'ctx-available-agent');
-      session.workers.set(worker.id, worker);
-      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {});
-      try {
-        await lifecycleManager.getAvailableWorker(session.id, worker.id);
-
-        expect(spy).toHaveBeenCalledTimes(1);
-        expect(spy.mock.calls[0][1].session).toBe(sessions.get(session.id)!);
-      } finally {
-        spy.mockRestore();
-      }
-    });
-
-    it('getAvailableWorker (terminal) passes the registry session to activateTerminalWorkerPty', async () => {
-      const session = createTestSession();
-      sessions.set(session.id, session);
-      const worker = makeDormantWorker('terminal', 'ctx-available-terminal');
-      session.workers.set(worker.id, worker);
-      const spy = spyOn(workerManager, 'activateTerminalWorkerPty').mockImplementation(async () => {});
-      try {
-        await lifecycleManager.getAvailableWorker(session.id, worker.id);
 
         expect(spy).toHaveBeenCalledTimes(1);
         expect(spy.mock.calls[0][1].session).toBe(sessions.get(session.id)!);
@@ -5760,7 +5606,7 @@ describe('WorkerLifecycleManager', () => {
         type: 'agent',
         agentId: CLAUDE_CODE_AGENT_ID,
       });
-      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => {});
+      const spy = spyOn(workerManager, 'activateAgentWorkerPty').mockImplementation(async () => ({ spawned: true, startedNewConversation: false, initialPromptAttached: false }));
       try {
         await lifecycleManager.restartAgentWorker(session.id, worker!.id, 'continue');
 
