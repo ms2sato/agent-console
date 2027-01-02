@@ -133,7 +133,7 @@ import { WorkerOutputFileManager, type HistoryReadResult, type HistoryRangeResul
 import type { SessionRepository } from '../repositories/index.js';
 import type { UserRepository } from '../repositories/user-repository.js';
 import type { TodoRepository } from '../repositories/todo-repository.js';
-import { resolveSpawnUsername } from './resolve-spawn-username.js';
+import { resolveRequestUsername, resolveSpawnUsername } from './resolve-spawn-username.js';
 import { resolveDisableClaudeAiConnectors } from './resolve-disable-claude-ai-connectors.js';
 import type { JobQueue } from '../jobs/index.js';
 import { SessionInitializationService } from './session-initialization-service.js';
@@ -3222,8 +3222,9 @@ export class SessionManager {
 
   /**
    * Resolve the OS username that should run git operations against a
-   * worktree at `locationPath`: the owning session's spawn user, or `null`
-   * when no session (live or paused) owns this path.
+   * worktree at `locationPath`: the owning session's account, or `null`
+   * when no session (live or paused) owns this path or the owning session
+   * has no resolvable account (`createdBy` missing or matching no user).
    *
    * Checks live (in-memory) sessions first, then falls back to paused
    * sessions, which are persisted in the database but removed from the
@@ -3233,8 +3234,8 @@ export class SessionManager {
    * for any PAUSED shared worktree, reintroducing the same
    * dubious-ownership class of bug fixed for live sessions.
    *
-   * Single source of this lookup so callers (the pull route today;
-   * potentially the delete route too) never duplicate the live-then-paused
+   * Single source of this lookup so callers (the pull and delete routes)
+   * never duplicate the live-then-paused
    * resolution order.
    */
   async resolveWorktreeOwnerUsername(locationPath: string): Promise<string | null> {
@@ -3242,13 +3243,19 @@ export class SessionManager {
       (s) => s.type === 'worktree' && s.locationPath === locationPath,
     );
     if (liveSession) {
-      return resolveSpawnUsername(liveSession.createdBy, this.userRepository);
+      return resolveRequestUsername(liveSession.createdBy, this.userRepository, {
+        toolName: 'resolveWorktreeOwnerUsername',
+        sessionId: liveSession.id,
+      });
     }
     const pausedSession = (await this.getAllPausedSessions()).find(
       (s) => s.type === 'worktree' && s.locationPath === locationPath,
     );
     if (pausedSession) {
-      return resolveSpawnUsername(pausedSession.createdBy, this.userRepository);
+      return resolveRequestUsername(pausedSession.createdBy, this.userRepository, {
+        toolName: 'resolveWorktreeOwnerUsername',
+        sessionId: pausedSession.id,
+      });
     }
     return null;
   }

@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { shellEscape } from '../../services/privilege-elevation.js';
+import type { RunAsUserOpts } from '../../services/privilege-elevation.js';
 import { rootLogger } from '../logger.js';
 import { timerClearedAfter } from '../../__tests__/utils/timer-capture.js';
 import { GIT_LOCATION_ENV_VARS } from '@agent-console/shared';
@@ -1860,6 +1861,59 @@ index abc1234..def5678 100644
           mod.__setRunAsUserForTesting(null);
         }
       });
+    });
+  });
+
+  describe('running as a given account', () => {
+    async function callsMadeBy(
+      stdout: string,
+      run: (mod: Awaited<ReturnType<typeof getGitModule>>) => Promise<unknown>,
+    ) {
+      const calls: Pick<RunAsUserOpts, 'username' | 'cwd' | 'command'>[] = [];
+      const mod = await getGitModule();
+      mod.__setRunAsUserForTesting(async (opts: RunAsUserOpts) => {
+        calls.push({ username: opts.username, cwd: opts.cwd, command: opts.command });
+        return { stdout, stderr: '', exitCode: 0, timedOut: false, cwdFailed: false };
+      });
+      try {
+        await run(mod);
+      } finally {
+        mod.__setRunAsUserForTesting(null);
+      }
+      return calls;
+    }
+
+    it('runs the clean check as the given account', async () => {
+      const calls = await callsMadeBy('', (mod) => mod.isWorkingDirectoryClean('/repo', 'alice'));
+
+      expect(spawnCalls.length).toBe(0);
+      expect(calls).toEqual([{ username: 'alice', cwd: '/repo', command: "'git' 'status' '--porcelain'" }]);
+    });
+
+    it('runs the commit list as the given account', async () => {
+      const calls = await callsMadeBy('', (mod) => mod.getBranchCommits('main', '/repo', 'alice'));
+
+      expect(spawnCalls.length).toBe(0);
+      expect(calls.map((c) => [c.username, c.cwd])).toEqual([['alice', '/repo']]);
+      expect(calls[0].command).toStartWith("'git' 'log' 'main..HEAD'");
+    });
+
+    it('reads the remote URL as the given account', async () => {
+      const calls = await callsMadeBy('git@github.com:owner/repo.git\n', (mod) => mod.getRemoteUrl('/repo', 'alice'));
+
+      expect(spawnCalls.length).toBe(0);
+      expect(calls).toEqual([{ username: 'alice', cwd: '/repo', command: "'git' 'remote' 'get-url' 'origin'" }]);
+    });
+
+    it('reads the repository name as the given account', async () => {
+      let orgRepo: string | null = null;
+      const calls = await callsMadeBy('git@github.com:owner/repo.git\n', async (mod) => {
+        orgRepo = await mod.getOrgRepoFromPath('/repo', 'alice');
+      });
+
+      expect(spawnCalls.length).toBe(0);
+      expect(calls.map((c) => c.username)).toEqual(['alice']);
+      expect(orgRepo as string | null).toBe('owner/repo');
     });
   });
 });

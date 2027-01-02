@@ -342,8 +342,8 @@ export async function getCurrentBranch(cwd: string, requestUser?: string | null)
 /**
  * Get remote URL for origin.
  */
-export async function getRemoteUrl(cwd: string): Promise<string | null> {
-  return gitSafe(['remote', 'get-url', 'origin'], cwd);
+export async function getRemoteUrl(cwd: string, requestUser?: string | null): Promise<string | null> {
+  return gitSafe(['remote', 'get-url', 'origin'], cwd, requestUser);
 }
 
 /**
@@ -759,8 +759,11 @@ export function parseOrgRepo(remoteUrl: string): string | null {
  *   filesystem path (worktree/template placement, session-data path
  *   resolution) where "no remote" must still resolve to *something*.
  */
-export async function getOrgRepoFromPath(repoPath: string): Promise<string | null> {
-  const remoteUrl = await getRemoteUrl(repoPath);
+export async function getOrgRepoFromPath(
+  repoPath: string,
+  requestUser?: string | null,
+): Promise<string | null> {
+  const remoteUrl = await getRemoteUrl(repoPath, requestUser);
   if (!remoteUrl) {
     return null;
   }
@@ -883,8 +886,8 @@ export interface CommitInfo {
  * Check if a working directory is clean (no uncommitted changes).
  * Uses `git status --porcelain` which outputs nothing when clean.
  */
-export async function isWorkingDirectoryClean(cwd: string): Promise<boolean> {
-  const output = await git(['status', '--porcelain'], cwd);
+export async function isWorkingDirectoryClean(cwd: string, requestUser?: string | null): Promise<boolean> {
+  const output = await git(['status', '--porcelain'], cwd, DEFAULT_GIT_TIMEOUT_MS, requestUser);
   return output === '';
 }
 
@@ -1413,11 +1416,20 @@ export async function getCommitsAhead(branch: string, cwd: string): Promise<numb
  * @example
  * const commits = await getBranchCommits('main', repoPath);
  */
-export async function getBranchCommits(baseRef: string, cwd: string): Promise<CommitInfo[]> {
+export async function getBranchCommits(
+  baseRef: string,
+  cwd: string,
+  requestUser?: string | null,
+): Promise<CommitInfo[]> {
   try {
     // Format: hash|shortHash|message|author|date
     const format = '%H|%h|%s|%an|%ai';
-    const output = await git(['log', `${baseRef}..HEAD`, `--format=${format}`], cwd);
+    const output = await git(
+      ['log', `${baseRef}..HEAD`, `--format=${format}`],
+      cwd,
+      DEFAULT_GIT_TIMEOUT_MS,
+      requestUser,
+    );
 
     if (!output) {
       return [];
