@@ -180,9 +180,10 @@ healthy session. The protection is structural, not an `if` at each site:
    cannot be reached is loaded from its record, never skipped.
 4. **Adopting a running process** is a new path in the worker manager: build the in-memory worker
    around an existing process, replay from the stored offset, then ask the target to
-   make the process draw its screen again, and take the activity state from that drawing. Until it
-   has arrived (or a short bound has passed) the state is not trusted: nothing is typed into an
-   adopted process because it looks idle. No command is typed again. A process found mid-start (sentinel not yet seen) is stopped
+   make the process draw its screen again, and take the activity state from that drawing. Until a
+   drawing or new output arrives the state is `unknown`, however long that takes. Text that waits
+   for an idle agent (message notices, timer and wakeup texts) stays queued while it is `unknown`; a
+   person's own typing does not depend on it. No command is typed again. A process found mid-start (sentinel not yet seen) is stopped
    and started normally.
 
 The same mechanism could later serve `local` through a runner on the server's own machine, so
@@ -565,7 +566,9 @@ the child's folder or processes go to the child's target.
 for. After typing the start command the server waits, for a short bound, until the agent's start is
 settled, and answers one of three: started (the agent is running past its start); ended at start
 (the process exited inside the bound; the exit status and the last lines of output are in the
-answer); not settled yet (the bound passed; the status operation tells later). A call from a target
+answer; it can be seen only when the typed line ends the login shell after the agent, which today's
+start does for a plain one-line command; for other commands the shell stays open, no exit is seen,
+and the answer is "not settled yet" unless the agent is seen running); not settled yet (the bound passed; the status operation tells later). A call from a target
 is held for that bound like any held call (section 7). A session whose agent ended at start is not
 reported as active. For sessions on a target this applies from stage 3; for local sessions it would
 change what every parent is told today, so it is a separate decision (section 13).
@@ -580,7 +583,7 @@ as the existing roll-back does for the worktree today.
 | `local` | a registered target or template | The call uses the existing local endpoint. The parent names the target; with none named the child is local, as today. Allowed by default (8.1 rule 2). |
 | a `trusted` target | the same target | The default; nothing to configure. Step 1 arrives as `agent-call`. |
 | a `trusted` target | another target, or `local` | Only when the parent's target lists it in `mayStartOn`. Message bodies and notices travel server to each side; the two targets never talk to each other. |
-| a `restricted` per-session box | a **fresh box from the same template** | The child never shares its parent's box: one box holds one session (section 8 line 7), and sibling children stay isolated from each other. Step 3 applies. |
+| a `restricted` per-session box | a **fresh box from the same template** | The child never shares its parent's box: one box holds one session (section 8 line 7), and sibling children stay isolated from each other, except for what they share through the person's agent folder when the template attaches one (section 8.2). Step 3 applies. |
 
 Rules for a child of a `restricted` parent, all judged from the server's records:
 

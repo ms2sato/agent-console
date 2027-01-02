@@ -523,7 +523,7 @@ One thing in a Claude Code `settings.json` layer that agent-console does not app
 - **See:** [Execution Targets design](design/execution-targets.md#82-three-placements)
 
 ### Person's agent folder
-**Proposed** (design doc only, not yet implemented). One folder per person that a [target template](#target-template) attaches to every short-lived box of that person, at the place where the agent keeps its own files, so that one sign-in and the conversation records outlive the box. AgentConsole never reads or copies its contents. The boxes of one person share it, so it weakens the separation between them.
+**Proposed** (design doc only, not yet implemented). One folder per person that a [target template](#target-template) may name; it is attached to every box started from that template for that person's sessions, at the place where the agent keeps its own files, so that one sign-in and the conversation records outlive the box. AgentConsole never reads or copies its contents. The boxes of one person share it, so it weakens the separation between them.
 - **See:** [Execution Targets design](design/execution-targets.md#82-three-placements)
 
 ### Target label
