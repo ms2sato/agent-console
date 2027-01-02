@@ -183,7 +183,10 @@ healthy session. The protection is structural, not an `if` at each site:
    make the process draw its screen again, and take the activity state from that drawing. Until a
    drawing or new output arrives the state is `unknown`, however long that takes. Text that waits
    for an idle agent (message notices, timer and wakeup texts) stays queued while it is `unknown`; a
-   person's own typing does not depend on it. No command is typed again. A process found mid-start (sentinel not yet seen) is stopped
+   person's own typing does not depend on it. The redraw is asked again at intervals while the state
+   is `unknown`. A message sent meanwhile is answered as kept, not delivered, and the session's
+   status shows `unknown`, so a parent or a person can see why it waits; any output, or a person
+   typing, ends it. No text is typed on a guess. No command is typed again. A process found mid-start (sentinel not yet seen) is stopped
    and started normally.
 
 The same mechanism could later serve `local` through a runner on the server's own machine, so
@@ -817,6 +820,8 @@ box from a template first, which is stage 5 material and no new risk for the pro
   transcripts there (today both read the server's filesystem by process id): stage 4. Until then, an
   agent on a target that moves to another conversation inside its own process is resumed into the
   one it was started with.
+- The interval at which a redraw is asked again (section 5 item 4), and whether an agent exists that
+  answers none (unverified).
 - The bound for settling a start (section 9.1), and whether local sessions get the same three
   answers (today's local answer is unverified): an owner decision.
 - Whether a `restricted` template should have the person's agent folder (section 8.2), given what it
