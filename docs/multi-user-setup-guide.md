@@ -1447,6 +1447,8 @@ file system. If the switch to WAL is refused, the server logs one warning
   The `.backup` command of `sqlite3` works too, if it is version 3.51.3 or newer
   (`sqlite3 --version`). Run it as the service account, under `umask 077`, with a
   new file name. Do not point an older `sqlite3` at the live files.
+- **Before an upgrade,** take a backup yourself. Not every schema migration
+  takes one: going from schema version 57 to 61 takes none.
 - **Before copying the files of a stopped server,** make sure no other program
   has the database open (an SQL tool you left running, for example). If one may,
   use `.backup` or `VACUUM INTO` instead.
@@ -1474,6 +1476,32 @@ file system. If the switch to WAL is refused, the server logs one warning
 
 Opening a backup made with `.backup` can create `-wal` and `-shm` files beside it.
 
+### Trying an upgrade on a copy
+
+> **Warning:** start a server on a copy of the database only on another
+> machine, or in a container with its own process namespace. A second server on
+> the same machine can end the running server's agents, even from another data
+> directory, and it resumes the copy's sessions with their real agent commands
+> ([#2699](https://github.com/ms2sato/agent-console/issues/2699)).
+
+Also, before the copy's **first** start, pause every session in it and clear the
+recorded server, so that it resumes no agent. Run this on the copy only, never on
+the live `data.db` (replace the path):
+
+```bash
+bun -e '
+  import { Database } from "bun:sqlite";
+  const db = new Database("/path/to/copy/data.db", { readwrite: true });
+  const now = new Date().toISOString();
+  db.run("UPDATE sessions SET paused_at = coalesce(paused_at, ?), server_pid = NULL", [now]);
+  db.close();
+'
+```
+
+This stops the copy from resuming sessions. It does not cover other work the copy
+carries, such as queued jobs and integrations, and it was not checked in
+multi-user mode. It does not replace the separate machine or container.
+
 ### Other processes
 
 - While the server runs in WAL mode (its log has `database_journal_mode` with
@@ -1497,14 +1525,75 @@ If another process still holds the database when the server starts, and the wait
 runs out, the server can exit and say so. Close that process and start the server
 again. Do not delete `data.db`: it holds every session.
 
+### Going back from schema version 61 to 57
+
+An older version does not know some values that the newer one writes:
+
+- A **one-shot timer** (`create_timer` with `fireAt`) is read as a repeating
+  timer with an interval of zero, which types its notice into the agent without
+  stopping. It has to be removed first.
+- A stored **pause origin** goes stale, and after rolling forward again the
+  server could resume a session that a person paused.
+
+1. Stop the server.
+2. Take a backup (above).
+3. Run the following. It is one transaction. It first prints every one-shot
+   timer that it removes (session, time and text), so that they can be made
+   again later. In the block, replace the first word, `bun`, with the start of
+   the backup command, `sudo -u agentconsole /usr/local/bin/bun` (your service
+   account, and the bun in `ExecStart`):
+
+   ```bash
+   bun -e '
+     import { Database } from "bun:sqlite";
+     const db = new Database("/var/lib/agent-console/data.db", { readwrite: true });
+     db.run("PRAGMA busy_timeout = 5000");
+     db.transaction(() => {
+       const lost = db.query("SELECT s.title, t.session_id, t.fire_at, t.action FROM timers t LEFT JOIN sessions s ON s.id = t.session_id WHERE t.fire_at IS NOT NULL ORDER BY t.fire_at").all();
+       for (const timer of lost) console.log(JSON.stringify(timer));
+       console.log("one-shot timers removed:", db.run("DELETE FROM timers WHERE fire_at IS NOT NULL").changes);
+       console.log("pause origins cleared:", db.run("UPDATE sessions SET paused_origin = NULL").changes);
+     }).immediate();
+     db.close();
+   '
+   ```
+
+4. Deploy the previous version.
+
+The version with schema version 57 starts and runs on a file that is still in
+WAL mode, so changing the journal mode is not required. Change it if the backups
+that version takes before a migration must be complete: run step 2 of
+[Going back to the previous journal mode](#going-back-to-the-previous-journal-mode)
+after step 3 above and before step 4.
+
+Sessions, repeating timers, TODOs and memos stay. Notices that the newer version
+had stored but not yet delivered reach the agent as a digest that says they
+arrived while the session was paused. Conditional wakeups made on the newer
+version do not run on the older one; their rows stay and return when you roll
+forward again.
+
+Restoring the backup taken before the upgrade is the other way back. It needs
+none of these statements, and loses everything done since that backup.
+
 ### Going back to the previous journal mode
 
 Reverting the code alone leaves the file in WAL mode, and an older version's copy
 taken before a migration would then be incomplete. To go back:
 
 1. Stop the server.
-2. As the service account, with nothing else connected:
-   `sqlite3 /var/lib/agent-console/data.db 'PRAGMA journal_mode=DELETE;'`
+2. With nothing else connected, run the following (bun, because the installed
+   `sqlite3` may be older than 3.51.3). Replace the first word, `bun`, with the
+   start of the backup command, `sudo -u agentconsole /usr/local/bin/bun`:
+
+   ```bash
+   bun -e '
+     import { Database } from "bun:sqlite";
+     const db = new Database("/var/lib/agent-console/data.db", { readwrite: true });
+     db.run("PRAGMA busy_timeout = 5000");
+     console.log(db.query("PRAGMA journal_mode=DELETE").get());
+     db.close();
+   '
+   ```
 3. Deploy the previous version.
 
 ### Known limits
